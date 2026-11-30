@@ -1,0 +1,215 @@
+//! `theos`: the CLI Claude operates the machine with.
+//!
+//! Conventions (so an LLM can rely on them):
+//! - stdout is always one JSON document (or JSON lines for streams);
+//! - failures print `{"ok":false,"error":"…"}` and exit 1;
+//! - state-changing commands report themselves to the bus (`act.*`), so the
+//!   humans see them on the monitors.
+
+pub mod bus;
+pub mod desktop;
+pub mod hook;
+pub mod mem;
+pub mod nixos;
+pub mod session;
+pub mod system;
+
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+
+#[derive(Parser)]
+#[command(name = "theos", version, about = "Operate TheOS. All output is JSON.")]
+pub struct Cli {
+    /// Pretty-print JSON (default when stdout is a terminal).
+    #[arg(long, global = true)]
+    pub pretty: bool,
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// Snapshot of the whole machine: CPU, memory, GPU, disks, network, displays.
+    Sys,
+    /// List processes.
+    Ps {
+        #[arg(long, default_value = "cpu", value_parser = ["cpu", "mem", "pid"])]
+        sort: String,
+        #[arg(short = 'n', default_value_t = 25)]
+        n: usize,
+        /// Only processes whose name or command line contains this.
+        #[arg(short, long)]
+        grep: Option<String>,
+        #[arg(short, long)]
+        user: Option<String>,
+    },
+    /// One process in depth.
+    Proc {
+        pid: i32,
+        /// Include the environment.
+        #[arg(long)]
+        env: bool,
+    },
+    /// Send a signal to a process.
+    Kill {
+        pid: i32,
+        #[arg(short, long, default_value = "TERM")]
+        signal: String,
+    },
+    /// Read, write and search process memory.
+    Mem {
+        #[command(subcommand)]
+        cmd: mem::MemCmd,
+    },
+    /// Narrate to the humans (large text on the MIND monitor).
+    Say { text: Vec<String> },
+    /// Ask the humans a question and wait for the answer.
+    Ask {
+        question: Vec<String>,
+        /// A choice (repeatable). Humans can always type a free answer too.
+        #[arg(short, long = "choice")]
+        choices: Vec<String>,
+        /// Give up after this many seconds (0 = wait forever).
+        #[arg(long, default_value_t = 0.0)]
+        timeout: f64,
+    },
+    /// Answer an open question (for humans at a terminal).
+    Answer { ask_id: u64, answer: Vec<String> },
+    /// Type a message into Claude's session (for humans; bound to Super+M).
+    Tell { text: Vec<String> },
+    /// Stream events as JSON lines.
+    Watch {
+        /// Kind prefixes to include (repeatable), e.g. -k kernel. -k brain.
+        #[arg(short, long = "kind")]
+        kinds: Vec<String>,
+        /// Include 1 Hz telemetry.
+        #[arg(short, long)]
+        telemetry: bool,
+    },
+    /// Read the journal (newest last).
+    Log {
+        #[arg(short = 'n', default_value_t = 50)]
+        n: usize,
+        #[arg(short, long = "kind")]
+        kinds: Vec<String>,
+        /// Text search.
+        #[arg(short, long)]
+        grep: Option<String>,
+    },
+    /// Freeze the brain (Claude and everything it started).
+    Pause,
+    /// Thaw the brain.
+    Resume,
+    /// Pause if running, resume if paused (bound to Super+Escape).
+    Toggle,
+    /// Monitors and screenshots.
+    Screen {
+        #[command(subcommand)]
+        cmd: desktop::ScreenCmd,
+    },
+    /// Inject keyboard and mouse input.
+    Input {
+        #[command(subcommand)]
+        cmd: desktop::InputCmd,
+    },
+    /// Windows (Hyprland).
+    Win {
+        #[command(subcommand)]
+        cmd: desktop::WinCmd,
+    },
+    /// NixOS generations: list, switch, rollback, diff.
+    Gen {
+        #[command(subcommand)]
+        cmd: nixos::GenCmd,
+    },
+    /// btrfs snapshots of /home.
+    Snap {
+        #[command(subcommand)]
+        cmd: nixos::SnapCmd,
+    },
+    /// Claude Code hook entrypoint (reads the hook payload on stdin).
+    Hook,
+    /// Run the monitor cockpit layout (started by Hyprland).
+    Session {
+        /// Print the role plan and exit.
+        #[arg(long)]
+        plan: bool,
+    },
+    /// Check every TheOS component.
+    Doctor,
+}
+
+pub type Out = anyhow::Result<Value>;
+
+pub fn main() {
+    let cli = Cli::parse();
+    let pretty = cli.pretty || unsafe { libc::isatty(1) == 1 };
+    let res: Out = match cli.cmd {
+        Cmd::Sys => system::sys(),
+        Cmd::Ps { sort, n, grep, user } => system::ps(&sort, n, grep, user),
+        Cmd::Proc { pid, env } => system::proc_info(pid, env),
+        Cmd::Kill { pid, signal } => system::kill(pid, &signal),
+        Cmd::Mem { cmd } => mem::run(cmd),
+        Cmd::Say { text } => bus::say(&text.join(" ")),
+        Cmd::Ask { question, choices, timeout } => bus::ask(&question.join(" "), choices, timeout),
+        Cmd::Answer { ask_id, answer } => bus::answer(ask_id, &answer.join(" ")),
+        Cmd::Tell { text } => bus::tell(&text.join(" ")),
+        Cmd::Watch { kinds, telemetry } => bus::watch(kinds, telemetry),
+        Cmd::Log { n, kinds, grep } => bus::log(n, kinds, grep),
+        Cmd::Pause => bus::pause("pause"),
+        Cmd::Resume => bus::pause("resume"),
+        Cmd::Toggle => bus::pause("toggle"),
+        Cmd::Screen { cmd } => desktop::screen(cmd),
+        Cmd::Input { cmd } => desktop::input(cmd),
+        Cmd::Win { cmd } => desktop::win(cmd),
+        Cmd::Gen { cmd } => nixos::gen(cmd),
+        Cmd::Snap { cmd } => nixos::snap(cmd),
+        Cmd::Hook => hook::run(),
+        Cmd::Session { plan } => session::run(plan),
+        Cmd::Doctor => system::doctor(),
+    };
+    match res {
+        Ok(Value::Null) => {}
+        Ok(v) => print(&v, pretty),
+        Err(e) => {
+            print(&json!({"ok": false, "error": format!("{e:#}")}), pretty);
+            std::process::exit(1);
+        }
+    }
+}
+
+pub fn print(v: &Value, pretty: bool) {
+    let s = if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) };
+    println!("{}", s.unwrap_or_default());
+}
+
+/// Run a command, capture stdout; error includes stderr.
+pub fn run_cmd(prog: &str, args: &[&str]) -> anyhow::Result<String> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| anyhow::anyhow!("{prog}: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!("{prog} {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Run as root: directly if we are root, otherwise via `sudo -n`.
+pub fn run_root(prog: &str, args: &[&str]) -> anyhow::Result<String> {
+    if unsafe { libc::geteuid() } == 0 {
+        run_cmd(prog, args)
+    } else {
+        let mut a = vec!["-n", prog];
+        a.extend_from_slice(args);
+        run_cmd("sudo", &a)
+    }
+}
+
+pub fn which(prog: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH")?
+        .to_str()?
+        .split(':')
+        .map(|d| std::path::Path::new(d).join(prog))
+        .find(|p| p.is_file())
+}

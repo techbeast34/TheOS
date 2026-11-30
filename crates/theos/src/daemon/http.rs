@@ -1,0 +1,161 @@
+//! The cockpit: static web UI + a WebSocket carrying events and telemetry.
+//! Loopback only. Cross-origin WebSockets are refused, because the cockpit can
+//! answer `theos ask` questions and pause the brain.
+
+use super::Hub;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use include_dir::{include_dir, Dir};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+static COCKPIT: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../cockpit");
+
+pub fn router(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .route("/", get(|| async { asset("index.html") }))
+        .route("/ws", get(ws))
+        .route("/api/state", get(|State(h): State<Arc<Hub>>| async move { Json(h.state()) }))
+        .route("/api/history", get(|State(h): State<Arc<Hub>>| async move { Json(json!(h.history(500, &[]))) }))
+        .route("/api/answer", post(answer))
+        .route("/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
+        .with_state(hub)
+}
+
+pub async fn serve(hub: Arc<Hub>) -> anyhow::Result<()> {
+    let addr = crate::paths::http_addr();
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, router(hub)).await?;
+    Ok(())
+}
+
+fn asset(path: &str) -> Response {
+    let path = path.trim_start_matches('/');
+    // Dev: serve from disk so the cockpit can be edited without rebuilding.
+    let body: Option<Vec<u8>> = match std::env::var("THEOS_COCKPIT_DIR") {
+        Ok(dir) if !path.contains("..") => std::fs::read(std::path::Path::new(&dir).join(path)).ok(),
+        _ => COCKPIT.get_file(path).map(|f| f.contents().to_vec()),
+    };
+    let Some(body) = body else { return (StatusCode::NOT_FOUND, "not found").into_response() };
+    let mime = match path.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("wav") => "audio/wav",
+        _ => "application/octet-stream",
+    };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    match headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
+        None => true,
+        Some(o) => {
+            let host = o.trim_start_matches("http://");
+            let port = crate::paths::http_addr().rsplit(':').next().unwrap_or("7700").to_string();
+            host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+        }
+    }
+}
+
+async fn answer(State(hub): State<Arc<Hub>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin").into_response();
+    }
+    let id = body.get("ask_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    let a = body.get("answer").and_then(|v| v.as_str()).unwrap_or("");
+    match hub.answer(id, a, "cockpit", None) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+async fn ws(State(hub): State<Arc<Hub>>, headers: HeaderMap, up: WebSocketUpgrade) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin").into_response();
+    }
+    up.on_upgrade(move |sock| session(hub, sock))
+}
+
+async fn session(hub: Arc<Hub>, mut sock: WebSocket) {
+    let mut rx = hub.events.subscribe();
+    let mut trx = hub.telemetry.subscribe();
+    let hello = json!({
+        "type": "hello",
+        "state": hub.state(),
+        "history": hub.history(600, &[]),
+        "telemetry_history": hub.telemetry_history.lock().unwrap().iter().map(|t| (**t).clone()).collect::<Vec<_>>(),
+    });
+    if sock.send(Message::Text(hello.to_string().into())).await.is_err() {
+        return;
+    }
+    loop {
+        let out = tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(ev) => json!({"type": "event", "event": *ev}),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => json!({"type": "lagged", "count": n}),
+                Err(_) => return,
+            },
+            r = trx.changed() => {
+                if r.is_err() { return; }
+                let t = trx.borrow_and_update().clone();
+                json!({"type": "telemetry", "data": *t})
+            }
+            msg = sock.recv() => match msg {
+                Some(Ok(Message::Text(t))) => { handle_client(&hub, &t); continue; }
+                Some(Ok(_)) => continue,
+                _ => return,
+            },
+        };
+        if sock.send(Message::Text(out.to_string().into())).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn handle_client(hub: &Hub, text: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+    match v.get("type").and_then(|t| t.as_str()) {
+        Some("answer") => {
+            let id = v.get("ask_id").and_then(|x| x.as_u64()).unwrap_or(0);
+            let a = v.get("answer").and_then(|x| x.as_str()).unwrap_or("");
+            let _ = hub.answer(id, a, "cockpit", None);
+        }
+        Some("pause") => {
+            let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("toggle");
+            if let Err(e) = super::brain::set_paused(hub, op, None) {
+                hub.emit(crate::Event::new("sys.warn").title("pause failed").text(format!("{e:#}")));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn origin_check() {
+        let mut h = HeaderMap::new();
+        assert!(same_origin(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:7700"));
+        assert!(same_origin(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!same_origin(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:7700.evil.example"));
+        assert!(!same_origin(&h));
+    }
+
+    #[test]
+    fn cockpit_is_embedded() {
+        assert!(COCKPIT.get_file("index.html").is_some());
+    }
+}
