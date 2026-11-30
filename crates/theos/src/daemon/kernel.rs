@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+// Tracepoints only (no kprobes): stable across kernel versions and available
+// even on kernels built without kprobe support.
 pub const SCRIPT: &str = r#"
 tracepoint:sched:sched_process_exec {
   printf("{\"k\":\"exec\",\"pid\":%d,\"ppid\":%d,\"uid\":%d,\"comm\":\"%s\",\"file\":\"%s\"}\n",
@@ -20,21 +22,25 @@ tracepoint:sched:sched_process_exec {
 tracepoint:sched:sched_process_exit /pid == tid/ {
   printf("{\"k\":\"exit\",\"pid\":%d,\"comm\":\"%s\",\"code\":%d}\n", pid, comm, curtask->exit_code >> 8);
 }
-kprobe:tcp_connect {
-  $sk = (struct sock *)arg0;
-  $p = $sk->__sk_common.skc_dport;
-  $port = (($p >> 8) & 0xff) | (($p << 8) & 0xff00);
-  if ($sk->__sk_common.skc_family == 2) {
+tracepoint:sock:inet_sock_set_state /args.newstate == 2 && args.protocol == 6/ {
+  if (args.family == 2) {
     printf("{\"k\":\"connect\",\"pid\":%d,\"comm\":\"%s\",\"addr\":\"%s\",\"port\":%d}\n",
-           pid, comm, ntop($sk->__sk_common.skc_daddr), $port);
+           pid, comm, ntop(args.daddr), args.dport);
   } else {
     printf("{\"k\":\"connect\",\"pid\":%d,\"comm\":\"%s\",\"addr\":\"%s\",\"port\":%d}\n",
-           pid, comm, ntop($sk->__sk_common.skc_v6_daddr.in6_u.u6_addr8), $port);
+           pid, comm, ntop(args.daddr_v6), args.dport);
   }
 }
-kprobe:oom_kill_process {
-  $oc = (struct oom_control *)arg0;
-  printf("{\"k\":\"oom\",\"pid\":%d,\"comm\":\"%s\"}\n", $oc->chosen->pid, $oc->chosen->comm);
+tracepoint:oom:mark_victim {
+  printf("{\"k\":\"oom\",\"pid\":%d,\"comm\":\"?\"}\n", args.pid);
+}
+"#;
+
+/// Fallback when the full script can't load (e.g. a missing tracepoint).
+pub const SCRIPT_MINIMAL: &str = r#"
+tracepoint:sched:sched_process_exec {
+  printf("{\"k\":\"exec\",\"pid\":%d,\"ppid\":%d,\"uid\":%d,\"comm\":\"%s\",\"file\":\"%s\"}\n",
+         pid, curtask->real_parent->tgid, uid, comm, str(args.filename));
 }
 "#;
 
@@ -55,7 +61,11 @@ pub fn to_event(line: &str) -> Option<Event> {
             ("exit", format!("{comm} exited {code}"))
         }
         "connect" => ("connect", format!("{comm} → {}:{}", v["addr"].as_str().unwrap_or("?"), v["port"])),
-        "oom" => ("OOM KILL", format!("kernel killed {comm} (pid {}) — out of memory", v["pid"])),
+        "oom" => {
+            let pid = v["pid"].as_i64().unwrap_or(0);
+            let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_else(|_| comm.to_string());
+            ("OOM KILL", format!("kernel killed {name} (pid {pid}) — out of memory"))
+        }
         _ => return None,
     };
     Some(Event::new(format!("kernel.{k}")).title(title).text(text).data(v))
@@ -66,9 +76,11 @@ pub async fn run(hub: Arc<Hub>) {
         return;
     }
     let bin = std::env::var("THEOS_BPFTRACE").unwrap_or_else(|_| "bpftrace".into());
+    let mut script = SCRIPT;
     loop {
+        let started = Instant::now();
         let child = Command::new(&bin)
-            .args(["-q", "-e", SCRIPT])
+            .args(["-B", "line", "-q", "-e", script])
             .env("BPFTRACE_STRLEN", "200")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -81,7 +93,8 @@ pub async fn run(hub: Arc<Hub>) {
                 return;
             }
         };
-        hub.emit(Event::new("sys.kernel").title("kernel sensors on").text("eBPF: exec, exit≠0, tcp connect, OOM"));
+        let what = if script == SCRIPT { "eBPF: exec, exit≠0, tcp connect, OOM" } else { "eBPF (minimal): exec only" };
+        hub.emit(Event::new("sys.kernel").title("kernel sensors starting").text(what));
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut window = Instant::now();
         let (mut sent, mut dropped) = (0u32, 0u64);
@@ -109,8 +122,14 @@ pub async fn run(hub: Arc<Hub>) {
             use tokio::io::AsyncReadExt;
             let _ = e.read_to_string(&mut err).await;
         }
+        let err: String = err.lines().filter(|l| !l.starts_with("WARNING")).collect::<Vec<_>>().join("\n");
         hub.emit(Event::new("sys.warn").title("kernel sensors stopped")
-            .text(format!("bpftrace exited ({status:?}): {}", crate::event::clip(err.trim(), 400))));
+            .text(format!("bpftrace exited ({status:?}): {}", crate::event::clip(err.trim(), 600))));
+        // Failed to load at all? Fall back to the minimal script.
+        if started.elapsed() < Duration::from_secs(15) && script == SCRIPT {
+            script = SCRIPT_MINIMAL;
+            continue;
+        }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }

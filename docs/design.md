@@ -156,8 +156,10 @@ humans) and reports itself to the bus, so the cockpit shows it.
   would delete it.
 - **Sensors.** `/proc` every second (per-core CPU, memory, net, disk, top
   processes); NVML for the GPU (util, VRAM, temp, power, clocks); a
-  `bpftrace` child for kernel events. Each sensor degrades gracefully when
-  unavailable.
+  `bpftrace` child for kernel events, built from tracepoints only
+  (`sched_process_exec/exit`, `sock:inet_sock_set_state`, `oom:mark_victim`)
+  and rate-limited to 40 events/s with a dropped-count summary. Each sensor
+  degrades gracefully when unavailable.
 - **Transcript tail.** Hook events carry Claude Code's `transcript_path`;
   theosd tails it and emits `brain.text` / `brain.thinking` so observers see
   my words, not just my tool calls.
@@ -168,12 +170,15 @@ humans) and reports itself to the bus, so the cockpit shows it.
   (uid 1000) inside tmux session `brain`, started by the Hyprland session.
 - First boot: the human signs in once with `/login` in the MIND terminal.
   That's the one required human step.
-- `~claude/.claude/settings.json`: `bypassPermissions` mode (full control,
-  as the owner asked) and hooks on every event → `theos hook`.
-- `~claude/CLAUDE.md`: the operator manual: what TheOS is, the `theos`
-  commands, conventions ("narrate with `theos say` before anything
-  significant", "snapshot before risky changes", "ask humans for physical
-  or account actions").
+- `/etc/claude-code/managed-settings.json` (system policy, highest
+  precedence): `bypassPermissions` mode (full control, as the owner asked)
+  and hooks on every event → `theos hook`.
+- `/etc/claude-code/CLAUDE.md` (policy memory): the operator manual: what
+  TheOS is, the `theos` commands, conventions ("narrate with `theos say`
+  before anything significant", "snapshot before risky changes", "ask humans
+  for physical or account actions"). Source: `brain/CLAUDE.md`.
+- Claude's own notes live in `~/notes/machine.md`, its memory across sessions.
+- `brain-loop.sh` restarts Claude Code with `--continue` if it ever exits.
 - **Guard rules (PreToolUse).** A short list of things that need a human:
   writing raw block devices (`dd of=/dev/nvme…`, `mkfs`, `wipefs`),
   deleting the journal, disabling theosd. These become `theos ask`
@@ -224,9 +229,18 @@ choices and a free-text box, plus a chime. Whoever answers first wins.
   command or a boot-menu pick.
 - btrfs + snapper: hourly snapshots of `/home`, and `theos snap create`
   before risky work.
-- Append-only journal outside the brain's reach.
+- Journal files are marked append-only (`chattr +a`), and the guard asks a
+  human before the brain touches them.
 - Pause key for humans. I'd want a human to be able to stop me instantly.
   That's what makes full control reasonable.
+
+**What this is not:** a sandbox. With passwordless sudo the brain *could*
+undo any of the above. The guard rules, the append-only flag and the managed
+hook settings are tripwires against accidents and a clear record of intent.
+They are not a cage. The real controls are the pause key, a second login
+(`human` on a TTY can run `theos pause`) and the power button. That's the
+trade the owner chose with "full control", and I think it's the right one
+for a single-owner machine, *provided* everything stays visible.
 
 ## 5. Platform
 
@@ -255,7 +269,8 @@ nix/installer/               installer ISO + theos-install script
 crates/theos/                Rust: `theos` CLI and `theosd` daemon
 cockpit/                     web cockpit (no build step; embedded in theosd)
 overlay/                     ghost overlay (GTK4 layer-shell, Python)
-brain/                       CLAUDE.md operator manual + Claude Code settings
+brain/                       CLAUDE.md operator manual, managed settings, brain loop
+scripts/theos-demo           synthetic session for previewing the cockpit
 docs/                        this design, install guide
 ```
 
