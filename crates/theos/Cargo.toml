@@ -1,0 +1,33 @@
+[package]
+name = "theos"
+version = "0.1.0"
+edition = "2021"
+description = "TheOS: an operating system whose primary user is Claude"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "theos"
+path = "src/bin/theos.rs"
+
+[[bin]]
+name = "theosd"
+path = "src/bin/theosd.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+include_dir = "0.7"
+libc = "0.2"
+nvml-wrapper = "0.11"
+regex = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"

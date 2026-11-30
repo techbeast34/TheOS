@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TheOS</title>
+<link rel="stylesheet" href="cockpit.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>TheOS</div>
+    <div class="role" id="role-label"></div>
+    <div class="status" id="status" data-state="connecting"><span class="dot"></span><span id="status-text">connecting</span></div>
+    <div class="meter" title="Events per second over the last 10 seconds"><span id="rate">0.0</span> ev/s</div>
+    <div class="meter" title="Actions Claude took in the last minute"><span id="apm">0</span> actions/min</div>
+    <div class="spacer"></div>
+    <div class="clock" id="clock"></div>
+  </header>
+
+  <main id="app"></main>
+
+  <!-- Pause banner -->
+  <div id="paused" class="paused" hidden>
+    <div class="paused-inner">
+      <div class="paused-title">PAUSED</div>
+      <div class="paused-sub">Claude is frozen mid-thought. Nothing it started is running.</div>
+      <button id="resume" class="btn">Resume <kbd>Super</kbd>+<kbd>Esc</kbd></button>
+    </div>
+  </div>
+
+  <!-- Question for the humans -->
+  <div id="ask" class="ask" hidden role="dialog" aria-modal="true" aria-labelledby="ask-q">
+    <div class="ask-card">
+      <div class="ask-head"><span class="badge k-ask">ASK</span> Claude needs a human</div>
+      <pre id="ask-q" class="ask-q"></pre>
+      <div id="ask-choices" class="ask-choices"></div>
+      <form id="ask-form" class="ask-form">
+        <input id="ask-input" autocomplete="off" placeholder="…or type an answer and press Enter">
+        <button class="btn" type="submit">Send</button>
+      </form>
+      <div class="ask-more" id="ask-more"></div>
+    </div>
+  </div>
+
+  <template id="tpl-mind">
+    <section class="panel narration" aria-label="Narration">
+      <h2>Claude says</h2>
+      <div id="say-now" class="say-now"><span class="muted">Nothing yet.</span></div>
+      <ol id="say-past" class="say-past"></ol>
+    </section>
+    <section class="panel thought" aria-label="Stream of thought">
+      <h2>Stream of thought <span class="hint">what Claude writes and reasons, as it happens</span></h2>
+      <div id="doing" class="doing"></div>
+      <ol id="thoughts" class="thoughts"></ol>
+    </section>
+  </template>
+
+  <template id="tpl-hands">
+    <section class="panel firehose" aria-label="Firehose">
+      <h2>Firehose <span class="hint">every event, real speed</span></h2>
+      <ol id="firehose" class="feed"></ol>
+    </section>
+    <section class="panel now" aria-label="Now">
+      <h2>Now</h2>
+      <div id="now" class="now-card"><span class="muted">Waiting for Claude to act.</span></div>
+      <h3>Just before</h3>
+      <ol id="recent" class="recent"></ol>
+    </section>
+    <section class="panel replay" aria-label="Replay at human speed">
+      <h2>Replay <span class="hint">human speed</span></h2>
+      <div class="replay-meta"><span id="behind">live</span><button id="to-live" class="btn small">Jump to live</button></div>
+      <div id="replay-card" class="replay-card"></div>
+      <ol id="replay-trail" class="replay-trail"></ol>
+    </section>
+    <section class="ticker" aria-label="Kernel events"><span class="badge k-kernel">KERNEL</span><div class="ticker-track" id="ticker"></div></section>
+  </template>
+
+  <template id="tpl-vitals">
+    <section class="panel v-cpu">
+      <h2>CPU <span class="hint" id="cpu-model"></span></h2>
+      <div class="hero-row">
+        <div class="hero"><div class="hero-n" id="cpu-total">–</div><div class="hero-l">total</div></div>
+        <div class="hero"><div class="hero-n" id="cpu-temp">–</div><div class="hero-l">temperature</div></div>
+        <div class="hero"><div class="hero-n" id="load">–</div><div class="hero-l">load 1/5/15</div></div>
+      </div>
+      <div class="cores" id="cores" aria-label="Per-thread utilization"></div>
+      <canvas class="spark" id="cpu-chart" height="120" data-label="CPU total %"></canvas>
+    </section>
+    <section class="panel v-gpu">
+      <h2>GPU <span class="hint" id="gpu-name"></span></h2>
+      <div class="hero-row">
+        <div class="hero"><div class="hero-n" id="gpu-util">–</div><div class="hero-l">utilization</div></div>
+        <div class="hero"><div class="hero-n" id="gpu-vram">–</div><div class="hero-l">VRAM</div></div>
+        <div class="hero"><div class="hero-n" id="gpu-temp">–</div><div class="hero-l">temperature</div></div>
+        <div class="hero"><div class="hero-n" id="gpu-power">–</div><div class="hero-l">power</div></div>
+      </div>
+      <canvas class="spark" id="gpu-chart" height="120" data-label="GPU utilization %"></canvas>
+    </section>
+    <section class="panel v-mem">
+      <h2>Memory</h2>
+      <div class="hero-row"><div class="hero"><div class="hero-n" id="mem-used">–</div><div class="hero-l" id="mem-total">used</div></div></div>
+      <div class="meterbar"><div id="mem-bar"></div></div>
+      <h3>Disks</h3>
+      <ul class="fs" id="fs"></ul>
+    </section>
+    <section class="panel v-net">
+      <h2>Network <span class="legend"><i class="sw s1"></i>down <i class="sw s2"></i>up</span></h2>
+      <canvas class="spark" id="net-chart" height="140" data-label="Network"></canvas>
+      <h2>Disk I/O <span class="legend"><i class="sw s1"></i>read <i class="sw s2"></i>write</span></h2>
+      <canvas class="spark" id="disk-chart" height="140" data-label="Disk"></canvas>
+    </section>
+    <section class="panel v-procs">
+      <h2>Processes <span class="hint" id="proc-count"></span></h2>
+      <table class="procs"><thead><tr><th>pid</th><th>user</th><th>name</th><th class="r">cpu %</th><th class="r">mem MB</th></tr></thead><tbody id="procs"></tbody></table>
+    </section>
+  </template>
+
+  <div id="tip" class="tip" hidden></div>
+  <script src="cockpit.js"></script>
+</body>
+</html>

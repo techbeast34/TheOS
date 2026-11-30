@@ -1,0 +1,169 @@
+//! Claude Code hook entrypoint. Configured for every hook event in
+//! ~claude/.claude/settings.json as `theos hook`.
+//!
+//! - Every event becomes a `brain.*` event on the bus (with the transcript
+//!   path, so theosd can tail Claude's words).
+//! - PreToolUse runs the guard rules; a hit becomes a `theos ask` and the
+//!   human's answer decides. If theosd is down, guarded actions are denied
+//!   (fail closed); everything else proceeds.
+
+use super::Out;
+use crate::client::{emit, Bus};
+use crate::event::{clip, Event};
+use crate::guard;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::time::Duration;
+
+/// One-line human summary of a tool call.
+pub fn summarize(tool: &str, input: &Value) -> String {
+    let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match tool {
+        "Bash" => s("command"),
+        "Read" | "Write" | "Edit" | "MultiEdit" => s("file_path"),
+        "NotebookEdit" => s("notebook_path"),
+        "Glob" => s("pattern"),
+        "Grep" => format!("{}  in {}", s("pattern"), if s("path").is_empty() { ".".into() } else { s("path") }),
+        "WebFetch" => s("url"),
+        "WebSearch" => s("query"),
+        "Task" | "Agent" => s("description"),
+        "TodoWrite" => "update plan".into(),
+        _ => clip(&input.to_string(), 300),
+    }
+}
+
+/// Shrink large strings inside a JSON value so events stay small.
+pub fn shrink(v: &Value, max: usize) -> Value {
+    match v {
+        Value::String(s) => Value::String(clip(s, max)),
+        Value::Array(a) => Value::Array(a.iter().take(50).map(|x| shrink(x, max)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), shrink(x, max))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Text of a tool result for display.
+pub fn result_text(resp: &Value) -> String {
+    let s = match resp {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => {
+            let mut parts = vec![];
+            for k in ["stdout", "stderr", "content", "output", "result", "filePath"] {
+                if let Some(t) = o.get(k).and_then(|v| v.as_str()).filter(|t| !t.trim().is_empty()) {
+                    parts.push(t.to_string());
+                }
+            }
+            if parts.is_empty() { resp.to_string() } else { parts.join("\n") }
+        }
+        other => other.to_string(),
+    };
+    clip(s.trim(), 2000)
+}
+
+pub fn to_event(p: &Value) -> Event {
+    let name = p["hook_event_name"].as_str().unwrap_or("Unknown");
+    let tool = p["tool_name"].as_str().unwrap_or("");
+    let input = p.get("tool_input").cloned().unwrap_or(Value::Null);
+    let mut data = json!({
+        "session_id": p["session_id"], "transcript_path": p["transcript_path"], "cwd": p["cwd"],
+    });
+    let (kind, title, text) = match name {
+        "PreToolUse" => {
+            data["tool"] = json!(tool);
+            data["input"] = shrink(&input, 4000);
+            ("brain.tool.pre", tool.to_string(), summarize(tool, &input))
+        }
+        "PostToolUse" => {
+            data["tool"] = json!(tool);
+            data["input"] = shrink(&input, 1000);
+            let resp = p.get("tool_response").cloned().unwrap_or(Value::Null);
+            data["result"] = json!(result_text(&resp));
+            ("brain.tool.post", tool.to_string(), summarize(tool, &input))
+        }
+        "UserPromptSubmit" => ("brain.prompt", "Prompt".into(), p["prompt"].as_str().unwrap_or("").to_string()),
+        "Stop" => ("brain.stop", "Turn finished".into(), "Claude finished and is waiting.".into()),
+        "SubagentStop" => ("brain.subagent.stop", "Sub-agent finished".into(), String::new()),
+        "Notification" => ("brain.notify", "Claude needs attention".into(), p["message"].as_str().unwrap_or("").to_string()),
+        "SessionStart" => ("brain.session.start", "Session started".into(), p["source"].as_str().unwrap_or("").to_string()),
+        "SessionEnd" => ("brain.session.end", "Session ended".into(), p["reason"].as_str().unwrap_or("").to_string()),
+        "PreCompact" => ("brain.compact", "Compacting memory".into(), "Context is full; Claude is summarizing its history.".into()),
+        other => ("brain.other", other.to_string(), String::new()),
+    };
+    Event::new(kind).title(title).text(clip(&text, 4000)).data(data)
+}
+
+fn decision(allow: bool, reason: &str) -> Value {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": if allow { "allow" } else { "deny" },
+        "permissionDecisionReason": reason,
+    }})
+}
+
+pub fn run() -> Out {
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let p: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let ev = to_event(&p);
+    let is_pre = ev.kind == "brain.tool.pre";
+    let tool = p["tool_name"].as_str().unwrap_or("").to_string();
+    let input = p.get("tool_input").cloned().unwrap_or(Value::Null);
+    emit(ev);
+
+    if !is_pre || std::env::var("THEOS_GUARD").as_deref() == Ok("off") {
+        return Ok(Value::Null);
+    }
+    let Some(hit) = guard::check_tool(&tool, &input) else { return Ok(Value::Null) };
+
+    let what = summarize(&tool, &input);
+    let question = format!("Claude wants to run:\n\n{what}\n\nThis {}. Allow it?", hit.reason);
+    let answer = Bus::connect().and_then(|mut b| {
+        b.call(&json!({"op": "ask", "question": question, "choices": ["Allow once", "Deny"], "timeout": 540}),
+               Some(Duration::from_secs(560)))
+    });
+    let out = match answer {
+        Ok(r) if r["answer"].as_str().is_some_and(|a| a.to_lowercase().starts_with("allow")) => {
+            decision(true, &format!("A human approved this ({} rule).", hit.rule))
+        }
+        Ok(r) => decision(false, &format!(
+            "A human denied this ({} rule). Their answer: {}. Find another way or ask them with `theos ask`.",
+            hit.rule, r["answer"].as_str().unwrap_or(""))),
+        Err(e) => decision(false, &format!("Guarded action ({}) needs human approval, but asking failed: {e:#}", hit.rule)),
+    };
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_hook_payloads() {
+        let e = to_event(&json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "nvidia-smi"}, "transcript_path": "/home/claude/.claude/projects/x/s.jsonl"}));
+        assert_eq!(e.kind, "brain.tool.pre");
+        assert_eq!(e.title, "Bash");
+        assert_eq!(e.text, "nvidia-smi");
+        assert_eq!(e.data["transcript_path"], "/home/claude/.claude/projects/x/s.jsonl");
+
+        let e = to_event(&json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"}, "tool_response": {"stdout": "hi", "stderr": ""}}));
+        assert_eq!(e.data["result"], "hi");
+
+        assert_eq!(to_event(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "do it"})).text, "do it");
+        assert_eq!(to_event(&json!({"hook_event_name": "Stop"})).kind, "brain.stop");
+    }
+
+    #[test]
+    fn shrink_clips_nested() {
+        let v = shrink(&json!({"a": "x".repeat(100), "b": [1, "y".repeat(100)]}), 10);
+        assert_eq!(v["a"].as_str().unwrap().chars().count(), 10);
+        assert_eq!(v["b"][0], 1);
+    }
+
+    #[test]
+    fn decisions() {
+        let d = decision(false, "no");
+        assert_eq!(d["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+}

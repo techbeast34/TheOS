@@ -1,0 +1,176 @@
+use super::{which, Out};
+use crate::client::{emit, Bus};
+use crate::event::Event;
+use crate::probe::{self, ProcSampler};
+use anyhow::{anyhow, bail};
+use serde_json::{json, Value};
+use std::fs;
+use std::time::Duration;
+
+pub fn sys() -> Out {
+    let a = probe::cpu_times();
+    std::thread::sleep(Duration::from_millis(250));
+    let b = probe::cpu_times();
+    let cores: Vec<f64> = a.cores.iter().zip(&b.cores).map(|(x, y)| probe::pct(*x, *y)).collect();
+    let gpu = probe::Gpu::open().map(|g| g.read()).unwrap_or_default();
+    let net = super::run_cmd("ip", &["-j", "-br", "addr"])
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!(probe::net_dev().iter().map(|(n, _, _)| n).collect::<Vec<_>>()));
+    let daemon = Bus::connect().and_then(|mut b| b.call(&json!({"op": "state"}), Some(Duration::from_secs(1)))).ok();
+    Ok(json!({
+        "host": probe::host(),
+        "cpu": {"model": probe::cpu_model(), "threads": cores.len(), "total_pct": probe::pct(a.all, b.all),
+                "cores_pct": cores, "temp_c": probe::cpu_temp()},
+        "mem": probe::mem(),
+        "gpu": gpu,
+        "fs": probe::filesystems(),
+        "net": net,
+        "displays": super::desktop::monitors().ok(),
+        "theosd": daemon.map(|d| json!({"reachable": true, "paused": d["paused"], "open_asks": d["asks"]}))
+                        .unwrap_or(json!({"reachable": false})),
+    }))
+}
+
+pub fn ps(sort: &str, n: usize, grep: Option<String>, user: Option<String>) -> Out {
+    let mut s = ProcSampler::default();
+    s.sample();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut ps = s.sample();
+    if let Some(g) = grep {
+        let g = g.to_lowercase();
+        ps.retain(|p| p.name.to_lowercase().contains(&g) || p.cmd.to_lowercase().contains(&g));
+    }
+    if let Some(u) = user {
+        ps.retain(|p| p.user == u);
+    }
+    match sort {
+        "mem" => ps.sort_by(|a, b| b.rss_mb.total_cmp(&a.rss_mb)),
+        "pid" => ps.sort_by_key(|p| p.pid),
+        _ => ps.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct).then(b.rss_mb.total_cmp(&a.rss_mb))),
+    }
+    let total = ps.len();
+    ps.truncate(n);
+    for p in &mut ps {
+        p.cmd = crate::event::clip(&p.cmd, 200);
+    }
+    Ok(json!({"total": total, "processes": ps}))
+}
+
+pub fn proc_info(pid: i32, env: bool) -> Out {
+    let users = probe::users();
+    let p = probe::read_proc(pid, &users).ok_or_else(|| anyhow!("no such process {pid}"))?;
+    let base = format!("/proc/{pid}");
+    let link = |n: &str| fs::read_link(format!("{base}/{n}")).ok().map(|p| p.display().to_string());
+    let status: serde_json::Map<String, Value> = fs::read_to_string(format!("{base}/status"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| matches!(*k, "VmPeak" | "VmSize" | "VmRSS" | "VmSwap" | "Threads" | "voluntary_ctxt_switches" | "nonvoluntary_ctxt_switches" | "CapEff" | "Seccomp"))
+        .map(|(k, v)| (k.to_string(), json!(v.trim())))
+        .collect();
+    let fds: Vec<String> = fs::read_dir(format!("{base}/fd"))
+        .map(|d| d.flatten().filter_map(|e| fs::read_link(e.path()).ok()).map(|p| p.display().to_string()).collect())
+        .unwrap_or_default();
+    let children: Vec<i32> = fs::read_dir(format!("{base}/task"))
+        .map(|d| {
+            d.flatten()
+                .flat_map(|t| fs::read_to_string(t.path().join("children")).unwrap_or_default()
+                    .split_whitespace().filter_map(|x| x.parse().ok()).collect::<Vec<i32>>())
+                .collect()
+        })
+        .unwrap_or_default();
+    let maps = super::mem::read_maps(pid).unwrap_or_default();
+    let mut by_perm = std::collections::BTreeMap::<String, u64>::new();
+    for m in &maps {
+        *by_perm.entry(m.perms.clone()).or_default() += m.end - m.start;
+    }
+    let environ = env.then(|| {
+        fs::read(format!("{base}/environ")).ok().map(|b| {
+            String::from_utf8_lossy(&b).split('\0').filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>()
+        })
+    });
+    Ok(json!({
+        "process": p,
+        "exe": link("exe"), "cwd": link("cwd"),
+        "cgroup": fs::read_to_string(format!("{base}/cgroup")).unwrap_or_default().trim(),
+        "status": status,
+        "children": children,
+        "fds": {"count": fds.len(), "first": fds.iter().take(40).collect::<Vec<_>>()},
+        "memory_regions": {"count": maps.len(), "bytes_by_perms": by_perm},
+        "environ": environ.flatten(),
+    }))
+}
+
+pub fn signal_number(s: &str) -> anyhow::Result<i32> {
+    if let Ok(n) = s.parse() {
+        return Ok(n);
+    }
+    Ok(match s.trim_start_matches("SIG").to_uppercase().as_str() {
+        "TERM" => libc::SIGTERM,
+        "KILL" => libc::SIGKILL,
+        "INT" => libc::SIGINT,
+        "HUP" => libc::SIGHUP,
+        "STOP" => libc::SIGSTOP,
+        "CONT" => libc::SIGCONT,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        "QUIT" => libc::SIGQUIT,
+        other => bail!("unknown signal {other}"),
+    })
+}
+
+pub fn kill(pid: i32, signal: &str) -> Out {
+    let sig = signal_number(signal)?;
+    let name = probe::read_proc(pid, &probe::users()).map(|p| p.name).unwrap_or_default();
+    if unsafe { libc::kill(pid, sig) } != 0 {
+        bail!("kill {pid}: {}", std::io::Error::last_os_error());
+    }
+    emit(Event::new("act.kill").title("signal").text(format!("SIG{signal} → {name} ({pid})"))
+        .data(json!({"pid": pid, "signal": sig, "name": name})));
+    Ok(json!({"ok": true, "pid": pid, "signal": sig, "name": name}))
+}
+
+pub fn doctor() -> Out {
+    let mut checks = vec![];
+    let mut check = |name: &str, ok: bool, detail: String| checks.push(json!({"check": name, "ok": ok, "detail": detail}));
+
+    match Bus::connect().and_then(|mut b| b.call(&json!({"op": "state"}), Some(Duration::from_secs(2)))) {
+        Ok(s) => check("theosd", true, format!("reachable; paused={}", s["paused"])),
+        Err(e) => check("theosd", false, format!("{e:#}")),
+    }
+    check("nixos", probe::nixos_generation().is_some(), format!("generation {:?}", probe::nixos_generation()));
+    match probe::Gpu::open() {
+        Some(g) => check("nvidia", true, g.read().first().map(|d| format!("{} driver {}", d["name"], d["driver"])).unwrap_or_default()),
+        None => check("nvidia", false, "NVML not available (driver not loaded?)".into()),
+    }
+    for (bin, why) in [
+        ("bpftrace", "kernel sensors"), ("hyprctl", "window control"), ("grim", "screenshots"),
+        ("ydotool", "input injection"), ("tmux", "brain session"), ("claude", "the brain"),
+        ("snapper", "home snapshots"), ("chattr", "append-only journal"), ("nixos-rebuild", "generations"),
+    ] {
+        let p = which(bin);
+        check(bin, p.is_some(), p.map(|p| p.display().to_string()).unwrap_or(format!("missing — needed for {why}")));
+    }
+    let ydo = std::env::var("YDOTOOL_SOCKET").unwrap_or("/run/ydotoold/socket".into());
+    check("ydotoold", std::path::Path::new(&ydo).exists(), ydo);
+    let (sock, sess) = crate::paths::brain_tmux();
+    let brain = super::run_cmd("tmux", &["-L", &sock, "has-session", "-t", &sess]).is_ok();
+    check("brain-session", brain, format!("tmux -L {sock} session {sess}"));
+    check("brain-cgroup", crate::daemon::brain::cgroup().is_some(),
+          crate::daemon::brain::cgroup().map(|p| p.display().to_string()).unwrap_or("not found (needed for pause)".into()));
+    let ok = checks.iter().all(|c| c["ok"] == true);
+    Ok(json!({"ok": ok, "checks": checks}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signals() {
+        assert_eq!(signal_number("KILL").unwrap(), 9);
+        assert_eq!(signal_number("SIGSTOP").unwrap(), libc::SIGSTOP);
+        assert_eq!(signal_number("15").unwrap(), 15);
+        assert!(signal_number("NOPE").is_err());
+    }
+}

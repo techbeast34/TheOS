@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Feed a realistic, synthetic Claude session into theosd.
+
+Lets you preview the cockpit without a live brain:
+
+    theos-demo            # one pass of the scripted session
+    theos-demo --loop     # forever
+    theos-demo --fast     # burst mode: shows what "too fast to read" looks like
+
+Events are clearly marked {"demo": true} in their data.
+"""
+import json
+import os
+import random
+import socket
+import sys
+import time
+
+SOCK = os.environ.get("THEOS_SOCK", "/run/theos/bus.sock")
+FAST = "--fast" in sys.argv
+TRANSCRIPT = "/home/claude/.claude/projects/-home-claude/demo.jsonl"
+
+
+def emit(kind, title="", text="", **data):
+    data["demo"] = True
+    if "typed" in data:
+        data["text"] = data.pop("typed")
+    ev = {"kind": kind, "title": title, "text": text, "data": data}
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(SOCK)
+        s.sendall((json.dumps({"op": "emit", "event": ev}) + "\n").encode())
+        s.recv(4096)
+
+
+def wait(sec):
+    time.sleep(sec * (0.08 if FAST else 1))
+
+
+def tool(name, summary, result, dur=0.6, **inp):
+    emit("brain.tool.pre", name, summary, tool=name, input=inp)
+    wait(dur)
+    emit("brain.tool.post", name, summary, tool=name, result=result)
+
+
+def kernel_burst(n):
+    progs = ["/run/current-system/sw/bin/nvidia-smi", "/run/current-system/sw/bin/cat", "/nix/store/…-coreutils/bin/ls",
+             "/run/current-system/sw/bin/grep", "/nix/store/…-hyprland/bin/hyprctl", "/run/current-system/sw/bin/theos"]
+    for _ in range(n):
+        p = random.choice(progs)
+        emit("kernel.exec", "exec", f"{p} ← {random.randint(1000, 9000)}", file=p)
+        time.sleep(0.01)
+
+
+def session():
+    emit("brain.prompt", "Prompt", "Get Cyberpunk running at a stable 120 fps on the main monitor, then tell me what you changed.")
+    wait(1.2)
+    emit("brain.thinking", text="The user wants a frame-rate target. First I need ground truth: GPU model, driver, current clocks and "
+         "thermals, which monitor is 'main', and whether the game is installed. I'll narrate before touching anything.")
+    wait(1.5)
+    emit("say", text="I'm going to check the GPU and the displays first. Nothing will change yet.")
+    wait(1.2)
+    tool("Bash", "theos sys --pretty", '{"gpu":[{"name":"NVIDIA GeForce RTX 5070","util_pct":3,"vram_used_mb":812,'
+         '"vram_total_mb":12227,"temp_c":41,"power_w":18.4,"driver":"580.95"}], "cpu":{"model":"AMD Ryzen 7 9800X3D 8-Core Processor"}}', 0.4)
+    kernel_burst(8)
+    tool("Bash", "theos screen list", '{"monitors":[{"name":"DP-1","width":2560,"height":1440,"refresh":165,"role":"desk"},'
+         '{"name":"DP-2","width":1920,"height":1080,"refresh":144,"role":"hands"},{"name":"HDMI-A-1","width":1920,"height":1080,"refresh":60,"role":"mind"}]}', 0.3)
+    wait(0.8)
+    emit("brain.text", text="The RTX 5070 is idle at 41 °C on driver 580.95. DP-1 (2560×1440 @ 165 Hz) is the desk monitor, so that's 'main'.")
+    wait(1.0)
+    tool("Grep", "Cyberpunk  in /home/claude/.local/share/Steam/steamapps", "appmanifest_1091500.acf: \"name\" \"Cyberpunk 2077\"", 0.3,
+         pattern="Cyberpunk")
+    emit("say", text="The game is installed. I'm launching it through Steam on the desk monitor — you'll see the window appear there.")
+    wait(1.0)
+    tool("Bash", "theos win launch -w 3 steam steam://rungameid/1091500", '{"ok":true}', 0.3)
+    kernel_burst(25)
+    emit("act.win", "launch", "steam steam://rungameid/1091500", workspace="3")
+    wait(1.5)
+    tool("Bash", "theos screen shot -o DP-1 --scale 0.5", '{"ok":true,"path":"/run/user/1000/theos-shots/shot-213307.114-DP-1.png"}', 0.2)
+    emit("act.screen", "screenshot", "DP-1 → /run/user/1000/theos-shots/shot-213307.114-DP-1.png")
+    tool("Read", "/run/user/1000/theos-shots/shot-213307.114-DP-1.png", "[image 1280×720: game main menu, 'Settings' at (412, 655)]", 0.5)
+    emit("brain.thinking", text="Main menu is up. Settings is at roughly (412,655) in the half-scale shot → (824,1310) in layout coordinates.")
+    tool("Bash", "theos input click 824 1310", '{"ok":true}', 0.15)
+    emit("act.input.click", "click", "left @ 824,1310", action="click", x=824, y=1310, button="left")
+    wait(0.4)
+    tool("Bash", "theos input key ctrl+f", '{"ok":true}', 0.1)
+    emit("act.input.key", "key", "ctrl+f", action="key", combo="ctrl+f")
+    tool("Bash", "theos input type 'DLSS'", '{"ok":true}', 0.1)
+    emit("act.input.type", "type", "DLSS", action="type", typed="DLSS")
+    wait(0.6)
+    emit("brain.text", text="DLSS is on 'Quality' and frame generation is off. Measuring before changing anything.")
+    tool("Bash", "nvidia-smi dmon -c 5 -s pucm", "# gpu   pwr gtemp mtemp    sm   mem   enc   dec  mclk  pclk\n    0   201    67     -    97    61     0     0 14001  2655\n"
+         "    0   205    68     -    98    62     0     0 14001  2655", 1.4)
+    kernel_burst(6)
+    emit("say", text="The GPU is pegged at 98% — it's the bottleneck, not the CPU. I'll switch DLSS to Balanced and enable frame generation.")
+    wait(1.0)
+    pid = random.randint(40000, 60000)
+    tool("Bash", f"theos mem find {pid} 120 --as f32 --writable", f'{{"count":1,"hits":[{{"addr":"0x7f3a1c2e40a8","region":"[heap]"}}]}}', 0.9)
+    emit("act.mem.find", "memory scan", f"Cyberpunk2077.exe ({pid}): \"120\" as f32 → 1 hits")
+    emit("brain.thinking", text="That's the frame-cap float the settings menu wrote. I could patch it live, but changing the setting through the UI is reversible and visible — better.")
+    tool("Bash", "theos input click 1630 870", '{"ok":true}', 0.12)
+    emit("act.input.click", "click", "left @ 1630,870", action="click", x=1630, y=870, button="left")
+    tool("Bash", f"theos mem read {pid} 0x7f3a1c2e40a8 4 --as f32", '{"value":[120.0]}', 0.1)
+    emit("act.mem.read", "memory read", f"Cyberpunk2077.exe ({pid}) 0x7f3a1c2e40a8 +4")
+    wait(0.5)
+    emit("kernel.connect", "connect", "steam → 155.133.248.38:27019", addr="155.133.248.38", port=27019)
+    tool("Bash", "nvidia-smi dmon -c 5 -s pucm", "    0   188    65     -    91    58     0     0 14001  2610", 1.4)
+    emit("brain.text", text="Average 127 fps over 60 s, 1% lows 109. Power dropped 205 → 188 W.")
+    emit("say", text="Done: 127 fps average with DLSS Balanced and frame generation. Before I save these as your defaults — do you want that?")
+    wait(0.6)
+    emit("brain.stop", "Turn finished", "Claude finished and is waiting.")
+
+
+def main():
+    emit("sys.demo", "demo", "synthetic session starting (events are marked demo)")
+    while True:
+        session()
+        if "--loop" not in sys.argv:
+            break
+        time.sleep(6)
+
+
+if __name__ == "__main__":
+    main()
