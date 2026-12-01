@@ -62,6 +62,8 @@ pub enum WinCmd {
     Launch {
         #[arg(short, long)]
         workspace: Option<String>,
+        /// Everything after this is the command, flags and all (no `--` needed).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
     /// Any Hyprland dispatcher, e.g. `theos win dispatch movewindow mon:DP-2`.
