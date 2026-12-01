@@ -4,8 +4,13 @@
   # Stable NixOS. The channel tarball works without GitHub API access;
   # flake.lock pins the exact revision.
   inputs.nixpkgs.url = "https://channels.nixos.org/nixos-26.05/nixexprs.tar.xz";
+  # unstable, for exactly one package: claude-code. Stable 26.05 lags behind
+  # upstream releases (we needed 2.1.228+ for Remote Control; stable only
+  # has 2.1.223), and nothing else on this system needs to move off stable
+  # just to get a newer client.
+  inputs.nixpkgs-unstable.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, nixpkgs-unstable }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs {
@@ -25,6 +30,10 @@
       overlays.default = final: prev: {
         theos = final.callPackage ./nix/pkgs/theos.nix { };
         theos-ghost = final.callPackage ./nix/pkgs/theos-ghost.nix { };
+        claude-code = (import nixpkgs-unstable {
+          inherit (final) system;
+          config.allowUnfree = true;
+        }).claude-code;
       };
 
       nixosModules.theos = {
