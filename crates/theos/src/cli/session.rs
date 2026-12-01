@@ -1,0 +1,270 @@
+//! `theos session`: lays the cockpit out across the monitors and keeps it
+//! that way when monitors come and go. Started once by Hyprland (exec-once).
+//!
+//! Roles, left to right (override per output in /etc/theos/monitors.json,
+//! e.g. {"DP-2": "desk"}):
+//!
+//!   1 monitor : all                      (cockpit + terminal; desk on workspace 3)
+//!   2         : mindhands, desk
+//!   3         : mind, hands, desk
+//!   4+        : mind, hands, desk, vitals, vitals…
+
+use super::desktop::{dispatch, hypr};
+use super::Out;
+use crate::client::emit;
+use crate::event::Event;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slot {
+    pub output: String,
+    pub role: String,
+    pub workspace: u32,
+}
+
+/// Default roles for n monitors (ordered left→right).
+pub fn default_roles(n: usize) -> Vec<&'static str> {
+    match n {
+        0 => vec![],
+        1 => vec!["all"],
+        2 => vec!["mindhands", "desk"],
+        3 => vec!["mind", "hands", "desk"],
+        _ => {
+            let mut v = vec!["mind", "hands", "desk"];
+            v.extend(std::iter::repeat_n("vitals", n - 3));
+            v
+        }
+    }
+}
+
+/// Plan the layout. `outputs` must be sorted left→right.
+pub fn plan(outputs: &[String], overrides: &HashMap<String, String>) -> Vec<Slot> {
+    let roles = default_roles(outputs.len());
+    let mut extra_vitals = 0;
+    outputs
+        .iter()
+        .zip(roles)
+        .map(|(o, r)| {
+            let role = overrides.get(o).cloned().unwrap_or_else(|| r.to_string());
+            let workspace = match role.as_str() {
+                "hands" => 2,
+                "desk" => 3,
+                "vitals" => {
+                    extra_vitals += 1;
+                    3 + extra_vitals
+                }
+                _ => 1, // mind, mindhands, all
+            };
+            Slot { output: o.clone(), role, workspace }
+        })
+        .collect()
+}
+
+fn roles_file() -> std::path::PathBuf {
+    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::Path::new(&base).join("theos-roles.json")
+}
+
+pub fn current_roles() -> Option<HashMap<String, String>> {
+    serde_json::from_str(&std::fs::read_to_string(roles_file()).ok()?).ok()
+}
+
+fn overrides() -> HashMap<String, String> {
+    std::fs::read_to_string(crate::paths::config_dir().join("monitors.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn outputs_left_to_right() -> Result<Vec<String>> {
+    let mut m: Vec<Value> = hypr(&["monitors"])?.as_array().cloned().unwrap_or_default();
+    m.sort_by_key(|x| (x["x"].as_i64().unwrap_or(0), x["y"].as_i64().unwrap_or(0)));
+    Ok(m.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect())
+}
+
+fn cockpit_url(role: &str) -> String {
+    format!("http://{}/?role={role}", crate::paths::http_addr())
+}
+
+fn spawn_browser(role: &str) -> Option<Child> {
+    let browser = std::env::var("THEOS_BROWSER").unwrap_or_else(|_| "chromium".into());
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    Command::new(browser)
+        .arg(format!("--app={}", cockpit_url(role)))
+        .arg(format!("--user-data-dir={runtime}/theos-cockpit-{role}"))
+        .args(["--no-first-run", "--no-default-browser-check", "--noerrdialogs", "--disable-infobars",
+               "--disable-session-crashed-bubble", "--autoplay-policy=no-user-gesture-required",
+               "--ozone-platform=wayland", "--disable-features=Translate"])
+        .spawn()
+        .ok()
+}
+
+fn spawn_terminal() -> Option<Child> {
+    let term = std::env::var("THEOS_TERMINAL").unwrap_or_else(|_| "foot".into());
+    let (sock, sess) = crate::paths::brain_tmux();
+    let attach = format!(
+        "printf '\\033]2;TheOS · brain\\007'; echo 'Waiting for the brain…'; \
+         until tmux -L {sock} has-session -t {sess} 2>/dev/null; do sleep 1; done; \
+         exec tmux -L {sock} attach -t {sess}"
+    );
+    Command::new(term).args(["--app-id=theos-brain", "--font=monospace:size=12", "--", "sh", "-c", &attach]).spawn().ok()
+}
+
+fn spawn_ghost(output: &str) -> Option<Child> {
+    Command::new(std::env::var("THEOS_GHOST").unwrap_or_else(|_| "theos-ghost".into())).args(["--output", output]).spawn().ok()
+}
+
+/// Wait for a window owned by `pid` to appear, then place it.
+fn place(pid: u32, workspace: u32, fullscreen: bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let found = hypr(&["clients"])
+            .ok()
+            .and_then(|c| c.as_array().cloned())
+            .is_some_and(|c| c.iter().any(|w| w["pid"].as_u64() == Some(pid as u64)));
+        if found {
+            let sel = format!("pid:{pid}");
+            let _ = dispatch(&["movetoworkspacesilent", &format!("{workspace},{sel}")]);
+            if fullscreen {
+                let _ = dispatch(&["focuswindow", &sel]);
+                let _ = dispatch(&["fullscreen", "0"]);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    emit(Event::new("sys.warn").title("session").text(format!("window for pid {pid} never appeared")));
+}
+
+struct Session {
+    terminal: Option<Child>,
+    cockpits: Vec<Child>,
+    ghosts: Vec<Child>,
+}
+
+impl Session {
+    fn apply(&mut self) -> Result<Vec<Slot>> {
+        let outs = outputs_left_to_right()?;
+        let slots = plan(&outs, &overrides());
+        let roles: HashMap<_, _> = slots.iter().map(|s| (s.output.clone(), s.role.clone())).collect();
+        let _ = std::fs::write(roles_file(), serde_json::to_string(&roles)?);
+
+        // Bind workspaces to monitors.
+        for s in &slots {
+            let _ = super::run_cmd("hyprctl", &["keyword", "workspace", &format!("{}, monitor:{}, default:true, persistent:true", s.workspace, s.output)]);
+            let _ = dispatch(&["moveworkspacetomonitor", &s.workspace.to_string(), &s.output]);
+            if s.role == "all" {
+                let _ = super::run_cmd("hyprctl", &["keyword", "workspace", &format!("3, monitor:{}, persistent:true", s.output)]);
+            }
+        }
+
+        // Relaunch cockpit pages and overlays for the new plan.
+        for mut c in self.cockpits.drain(..).chain(self.ghosts.drain(..)) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if self.terminal.as_mut().is_none_or(|t| t.try_wait().ok().flatten().is_some()) {
+            self.terminal = spawn_terminal();
+            if let Some(t) = &self.terminal {
+                place(t.id(), 1, false);
+            }
+        }
+        for s in &slots {
+            let page = match s.role.as_str() {
+                "desk" => None,
+                r => Some(r),
+            };
+            if let Some(role) = page {
+                if let Some(c) = spawn_browser(role) {
+                    // Pages sharing workspace 1 with the terminal tile beside it.
+                    place(c.id(), s.workspace, !matches!(role, "mind" | "mindhands" | "all"));
+                    self.cockpits.push(c);
+                }
+            }
+            if matches!(s.role.as_str(), "desk" | "all") {
+                if let Some(g) = spawn_ghost(&s.output) {
+                    self.ghosts.push(g);
+                }
+            }
+        }
+
+        // Hand the humans the desk.
+        if let Some(d) = slots.iter().find(|s| s.role == "desk" || s.role == "all") {
+            let _ = dispatch(&["focusmonitor", &d.output]);
+            let _ = dispatch(&["workspace", if d.role == "all" { "1" } else { "3" }]);
+        }
+        emit(Event::new("sys.session").title("cockpit layout")
+            .text(slots.iter().map(|s| format!("{}={}", s.output, s.role.to_uppercase())).collect::<Vec<_>>().join("  "))
+            .data(json!(roles)));
+        Ok(slots)
+    }
+}
+
+pub fn run(plan_only: bool) -> Out {
+    if plan_only {
+        let outs = outputs_left_to_right()?;
+        let slots = plan(&outs, &overrides());
+        return Ok(json!(slots.iter().map(|s| json!({"output": s.output, "role": s.role, "workspace": s.workspace})).collect::<Vec<_>>()));
+    }
+    // Wait for the compositor and the daemon.
+    for _ in 0..60 {
+        if hypr(&["monitors"]).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let _ = super::run_cmd("systemctl", &["--user", "start", "theos-brain.service"]);
+    let mut s = Session { terminal: None, cockpits: vec![], ghosts: vec![] };
+    s.apply()?;
+
+    // Re-layout on hotplug.
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    let sock = format!("{runtime}/hypr/{sig}/.socket2.sock");
+    loop {
+        let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) else {
+            std::thread::sleep(Duration::from_secs(5));
+            continue;
+        };
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if line.starts_with("monitoradded>>") || line.starts_with("monitorremoved>>") {
+                std::thread::sleep(Duration::from_millis(1500)); // let the burst settle
+                if let Err(e) = s.apply() {
+                    emit(Event::new("sys.warn").title("session").text(format!("re-layout failed: {e:#}")));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("DP-{i}")).collect()
+    }
+
+    #[test]
+    fn roles_by_count() {
+        let r = |n| plan(&names(n), &HashMap::new()).into_iter().map(|s| (s.role, s.workspace)).collect::<Vec<_>>();
+        assert_eq!(r(1), vec![("all".into(), 1)]);
+        assert_eq!(r(2), vec![("mindhands".into(), 1), ("desk".into(), 3)]);
+        assert_eq!(r(3), vec![("mind".into(), 1), ("hands".into(), 2), ("desk".into(), 3)]);
+        assert_eq!(r(5)[3..], [("vitals".into(), 4), ("vitals".into(), 5)]);
+    }
+
+    #[test]
+    fn overrides_apply() {
+        let o = HashMap::from([("DP-0".to_string(), "desk".to_string()), ("DP-2".to_string(), "mind".to_string())]);
+        let p = plan(&names(3), &o);
+        assert_eq!(p[0].role, "desk");
+        assert_eq!(p[0].workspace, 3);
+        assert_eq!(p[2].role, "mind");
+    }
+}

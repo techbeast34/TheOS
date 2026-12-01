@@ -1,0 +1,40 @@
+# Host configuration for the rig. Disks are referenced by label (set by
+# theos-install), so this file is not tied to a particular drive.
+{ lib, ... }:
+
+{
+  imports = [ ./hardware-configuration.nix ];
+
+  networking.hostName = "theos";
+  services.automatic-timezoned.enable = true;
+  i18n.defaultLocale = "en_US.UTF-8";
+  console.keyMap = "us";
+
+  boot.loader.systemd-boot.enable = true;
+  boot.loader.efi.canTouchEfiVariables = true;
+
+  fileSystems = let
+    btrfs = subvol: {
+      device = "/dev/disk/by-label/THEOS-ROOT";
+      fsType = "btrfs";
+      options = [ "subvol=${subvol}" "compress=zstd" "noatime" ];
+    };
+  in {
+    "/" = btrfs "@";
+    "/home" = btrfs "@home";
+    "/nix" = btrfs "@nix";
+    "/var/log" = btrfs "@log" // { neededForBoot = true; };
+    "/var/lib/theos" = btrfs "@theos";
+    "/boot" = {
+      device = "/dev/disk/by-label/THEOS-ESP";
+      fsType = "vfat";
+      options = [ "umask=0077" ];
+    };
+  };
+  zramSwap.enable = true;
+
+  # Override monitor roles here once the outputs are known, e.g.
+  # theos.monitors = { "DP-1" = "desk"; "DP-2" = "hands"; "HDMI-A-1" = "mind"; };
+
+  system.stateVersion = "26.05";
+}

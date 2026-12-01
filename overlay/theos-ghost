@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""theos-ghost: a click-through overlay on the DESK monitor that shows the
+humans what Claude's hands are doing.
+
+- a ripple where Claude clicks (left = blue, right = orange, double = two rings)
+- a caption with what it types and which keys it presses
+- a soft border glow while Claude is driving the keyboard/mouse
+- a red border while the brain is paused
+
+It draws on a wlr-layer-shell OVERLAY surface with an empty input region, so
+it never steals a click or a keystroke.
+
+    theos-ghost --output DP-1
+"""
+import argparse
+import json
+import math
+import os
+import socket
+import subprocess
+import threading
+import time
+from ctypes import CDLL
+
+# gtk4-layer-shell must be loaded before GTK itself.
+CDLL("libgtk4-layer-shell.so")
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+from gi.repository import Gtk4LayerShell as Layer  # noqa: E402
+
+SOCK = os.environ.get("THEOS_SOCK", "/run/theos/bus.sock")
+BLUE = (0x33 / 255, 0x8C / 255, 0xED / 255)
+ORANGE = (0xE7 / 255, 0x66 / 255, 0x24 / 255)
+RED = (0xDC / 255, 0x3C / 255, 0x3D / 255)
+
+
+class Scene:
+    """Pure state + drawing; no GTK, so it can be reasoned about (and tested) alone."""
+
+    RIPPLE_S = 0.9
+    CAPTION_S = 2.6
+    ACTIVE_S = 2.0
+
+    def __init__(self, origin=(0, 0)):
+        self.ox, self.oy = origin
+        self.ripples = []  # (t0, x, y, color, double)
+        self.captions = []  # (t0, text)
+        self.last_input = 0.0
+        self.paused = False
+
+    def event(self, ev, now=None):
+        now = now or time.monotonic()
+        kind = ev.get("kind", "")
+        d = ev.get("data") or {}
+        if kind == "human.pause":
+            self.paused = True
+        elif kind == "human.resume":
+            self.paused = False
+        if not kind.startswith("act.input."):
+            return False
+        self.last_input = now
+        action = d.get("action")
+        if action == "click" and d.get("x") is not None:
+            color = ORANGE if d.get("button") == "right" else BLUE
+            self.ripples.append((now, d["x"] - self.ox, d["y"] - self.oy, color, bool(d.get("double"))))
+        elif action == "type":
+            self.captions.append((now, f"⌨  {d.get('text', ev.get('text', ''))}"))
+        elif action == "key":
+            self.captions.append((now, f"⌘  {d.get('combo', ev.get('text', ''))}"))
+        elif action == "scroll":
+            self.captions.append((now, f"⇅  scroll {d.get('amount')}"))
+        self.captions = self.captions[-4:]
+        return True
+
+    def busy(self, now):
+        return (now - self.last_input < self.ACTIVE_S) or self.ripples or self.captions
+
+    def draw(self, cr, w, h, now):
+        self.ripples = [r for r in self.ripples if now - r[0] < self.RIPPLE_S]
+        self.captions = [c for c in self.captions if now - c[0] < self.CAPTION_S]
+
+        # border: red when paused, blue glow while Claude has the controls
+        glow = max(0.0, 1 - (now - self.last_input) / self.ACTIVE_S)
+        if self.paused:
+            cr.set_source_rgba(*RED, 0.9)
+            cr.set_line_width(8)
+            cr.rectangle(4, 4, w - 8, h - 8)
+            cr.stroke()
+        elif glow > 0:
+            for i, a in enumerate((0.55, 0.25, 0.1)):
+                cr.set_source_rgba(*BLUE, a * glow)
+                cr.set_line_width(3)
+                cr.rectangle(2 + i * 4, 2 + i * 4, w - 4 - i * 8, h - 4 - i * 8)
+                cr.stroke()
+            self._label(cr, w - 16, 16, "CLAUDE HAS THE CONTROLS", BLUE, align="right", alpha=glow)
+
+        for t0, x, y, color, double in self.ripples:
+            p = (now - t0) / self.RIPPLE_S
+            for k in ((0.0, 0.25) if double else (0.0,)):
+                q = min(1.0, max(0.0, p - k))
+                cr.set_source_rgba(*color, 0.9 * (1 - q))
+                cr.set_line_width(4)
+                cr.new_sub_path()
+                cr.arc(x, y, 10 + 46 * q, 0, 2 * math.pi)
+                cr.stroke()
+            cr.set_source_rgba(*color, 0.95 * (1 - p))
+            cr.new_sub_path()
+            cr.arc(x, y, 6, 0, 2 * math.pi)
+            cr.fill()
+
+        y = h - 60
+        for t0, text in reversed(self.captions):
+            a = 1.0 - max(0.0, (now - t0) - (self.CAPTION_S - 0.6)) / 0.6
+            self._label(cr, w / 2, y, text, BLUE, align="center", alpha=a, size=26)
+            y -= 52
+
+    @staticmethod
+    def _label(cr, x, y, text, color, align="left", alpha=1.0, size=15):
+        cr.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(size)
+        ext = cr.text_extents(text)
+        pad = size * 0.6
+        bw, bh = ext.width + 2 * pad, size + 2 * pad * 0.8
+        bx = x - bw / 2 if align == "center" else (x - bw if align == "right" else x)
+        cr.set_source_rgba(0.06, 0.06, 0.07, 0.85 * alpha)
+        cr.rectangle(bx, y, bw, bh)
+        cr.fill()
+        cr.set_source_rgba(*color, alpha)
+        cr.rectangle(bx, y, 4, bh)
+        cr.fill()
+        cr.set_source_rgba(0.93, 0.93, 0.93, alpha)
+        cr.move_to(bx + pad, y + bh / 2 + ext.height / 2 - 2)
+        cr.show_text(text)
+        cr.new_path()
+
+
+def monitor_origin(output):
+    try:
+        mons = json.loads(subprocess.run(["hyprctl", "-j", "monitors"], capture_output=True, text=True).stdout)
+        for m in mons:
+            if m["name"] == output:
+                return m["x"], m["y"]
+    except Exception:
+        pass
+    return 0, 0
+
+
+def bus_thread(on_event):
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(SOCK)
+                s.sendall(b'{"op":"subscribe","kinds":["act.input.","human."]}\n')
+                for line in s.makefile():
+                    try:
+                        GLib.idle_add(on_event, json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        time.sleep(2)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--output", required=True, help="monitor connector name, e.g. DP-1")
+    args = ap.parse_args()
+    scene = Scene(monitor_origin(args.output))
+
+    def activate(app):
+        win = Gtk.ApplicationWindow(application=app)
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, "theos-ghost")
+        Layer.set_layer(win, Layer.Layer.OVERLAY)
+        for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(win, edge, True)
+        Layer.set_exclusive_zone(win, -1)
+        Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
+        display = win.get_display()
+        mons = display.get_monitors()
+        for i in range(mons.get_n_items()):
+            m = mons.get_item(i)
+            if m.get_connector() == args.output:
+                Layer.set_monitor(win, m)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window { background: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        area = Gtk.DrawingArea()
+        area.set_draw_func(lambda _a, cr, w, h: scene.draw(cr, w, h, time.monotonic()))
+        win.set_child(area)
+
+        # Click-through: an empty input region.
+        win.connect("realize", lambda w: w.get_surface().set_input_region(cairo.Region()))
+
+        ticking = {"on": False}
+
+        def tick():
+            area.queue_draw()
+            if scene.busy(time.monotonic()):
+                return True
+            ticking["on"] = False
+            area.queue_draw()
+            return False
+
+        def on_event(ev):
+            changed = scene.event(ev) or ev.get("kind", "").startswith("human.")
+            if changed and not ticking["on"]:
+                ticking["on"] = True
+                GLib.timeout_add(16, tick)
+            area.queue_draw()
+            return False
+
+        threading.Thread(target=bus_thread, args=(on_event,), daemon=True).start()
+        win.present()
+
+    app = Gtk.Application(application_id=f"os.theos.ghost.{args.output.replace('-', '_')}")
+    app.connect("activate", activate)
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()
