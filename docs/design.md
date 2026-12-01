@@ -255,7 +255,10 @@ for a single-owner machine, *provided* everything stays visible.
   Filesystems are referenced by label, so the config isn't tied to a disk.
 - **Users:** `claude` (autologin, sudo NOPASSWD) and `human` (wheel; initial
   password set at install).
-- **Gaming:** Steam enabled. It's the owner's gaming PC.
+- **Ownership:** the OS is Claude's; the machine is the owner's. Other disks
+  (the owner's Windows disk) are mounted read-only by default, and boot
+  entries need the owner's OK. Steam/Proton stay so Claude may run the
+  owner's Windows games, which the owner has allowed.
 
 ## 6. Repository layout
 
