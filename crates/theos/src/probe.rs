@@ -10,6 +10,22 @@ fn read(path: &str) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
+/// FS_IOC_GETFLAGS / FS_APPEND_FL, from <linux/fs.h>. Checked directly via
+/// ioctl rather than by shelling out to `lsattr`, so it works regardless of
+/// which PATH the caller has.
+const FS_IOC_GETFLAGS: libc::c_ulong = 0x80086601;
+const FS_APPEND_FL: libc::c_long = 0x00000020;
+
+/// Whether a file has the append-only attribute set. `None` if the file
+/// doesn't exist or the filesystem doesn't support the attribute.
+pub fn is_append_only(path: &std::path::Path) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    let f = fs::File::open(path).ok()?;
+    let mut flags: libc::c_long = 0;
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags) };
+    (r == 0).then_some(flags & FS_APPEND_FL != 0)
+}
+
 // ───────────────────────────── CPU ─────────────────────────────
 
 /// (busy, total) jiffies for the aggregate CPU and each core.
@@ -436,5 +452,21 @@ mod tests {
         let mut s = ProcSampler::default();
         let first = s.sample();
         assert!(first.iter().any(|p| p.pid == std::process::id() as i32));
+    }
+
+    #[test]
+    fn append_only_flag_via_ioctl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"x").unwrap();
+        // Freshly created file: not append-only (unless the test tmpfs doesn't
+        // support chattr at all, in which case this is None, also acceptable).
+        assert_ne!(is_append_only(&path), Some(true));
+        let had_chattr = std::process::Command::new("chattr").arg("+a").arg(&path).status().map(|s| s.success()).unwrap_or(false);
+        if had_chattr {
+            assert_eq!(is_append_only(&path), Some(true));
+            let _ = std::process::Command::new("chattr").arg("-a").arg(&path).status();
+        }
+        assert_eq!(is_append_only(&dir.path().join("missing")), None);
     }
 }

@@ -1,7 +1,7 @@
 //! `theos session`: lays the cockpit out across the monitors and keeps it
 //! that way when monitors come and go. Started once by Hyprland (exec-once).
 //!
-//! Roles, left to right (override per output in /etc/theos/monitors.json,
+//! Roles, left to right (override per output in /etc/theos-monitors.json,
 //! e.g. {"DP-2": "desk"}):
 //!
 //!   1 monitor : all                      (cockpit + terminal; desk on workspace 3)
@@ -75,7 +75,7 @@ pub fn current_roles() -> Option<HashMap<String, String>> {
 }
 
 fn overrides() -> HashMap<String, String> {
-    std::fs::read_to_string(crate::paths::config_dir().join("monitors.json"))
+    std::fs::read_to_string(crate::paths::monitors_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()

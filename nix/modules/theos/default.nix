@@ -65,7 +65,7 @@ in
       commands = [{ command = "ALL"; options = [ "NOPASSWD" ]; }];
     }];
 
-    environment.etc."theos/monitors.json".text = builtins.toJSON cfg.monitors;
+    environment.etc."theos-monitors.json".text = builtins.toJSON cfg.monitors;
 
     systemd.services.theosd = {
       description = "TheOS daemon: journal, sensors, cockpit";

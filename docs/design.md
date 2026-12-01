@@ -187,7 +187,7 @@ humans) and reports itself to the bus, so the cockpit shows it.
 ### 4.4 Human interface
 
 **Monitor roles**, assigned left-to-right by `theos session`, overridable in
-`/etc/theos/monitors.json`:
+`/etc/theos-monitors.json`:
 
 | Monitors | Assignment |
 |---|---|
