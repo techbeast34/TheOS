@@ -32,7 +32,9 @@ fn rules() -> &'static [Rule] {
               r"\b(mkfs(\.\w+)?|wipefs|blkdiscard|mkswap)\b|\bsgdisk\b[^|;&]*(-Z|--zap|-o|--clear)|\bparted\b[^|;&]*\b(mklabel|rm|mkpart|resizepart)\b"),
             r("firmware", "flashes firmware (can brick hardware)",
               r"\bflashrom\b[^|;&]*\s-w|\bfwupdmgr\s+(update|install|downgrade)"),
-            r("journal", "touches the TheOS journal (the humans' record of what happened)",
+            r("boot-entries", "changes the machine's UEFI boot entries or boot order (the machine is the owner's)",
+              r"\befibootmgr\b[^|;&]*\s(-c|--create|-B|--delete-bootnum|-o|--bootorder|-a|--active|-A|--inactive)\b"),
+            r("journal","touches the TheOS journal (the humans' record of what happened)",
               r"(\brm\b|\bshred\b|\btruncate\b|\bmv\b|\bchattr\b|>)[^|;&]*/var/lib/theos/journal"),
             r("daemon", "stops or disables theosd (the humans would lose sight of the brain)",
               r"\bsystemctl\b[^|;&]*\b(stop|disable|mask|kill)\b[^|;&]*\btheosd\b|\bkill(all)?\b[^|;&]*\btheosd\b"),
@@ -81,6 +83,8 @@ mod tests {
         assert_eq!(rule("sgdisk --zap-all /dev/nvme1n1"), Some("format"));
         assert_eq!(rule("parted /dev/sda mklabel gpt"), Some("format"));
         assert_eq!(rule("sudo fwupdmgr update"), Some("firmware"));
+        assert_eq!(rule("sudo efibootmgr -o 0001,0000"), Some("boot-entries"));
+        assert_eq!(rule("efibootmgr -B -b 0003"), Some("boot-entries"));
         assert_eq!(rule("sudo rm -rf /var/lib/theos/journal/2026-11-30.jsonl"), Some("journal"));
         assert_eq!(rule("echo > /var/lib/theos/journal/x"), Some("journal"));
         assert_eq!(rule("sudo systemctl stop theosd"), Some("daemon"));
@@ -99,6 +103,7 @@ mod tests {
             "sudo nixos-rebuild switch --flake /etc/theos#rig",
             "parted -l",
             "fwupdmgr get-devices",
+            "efibootmgr -v",
             "theos log -n 20",
         ] {
             assert_eq!(rule(ok), None, "{ok}");
