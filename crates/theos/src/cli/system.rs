@@ -147,7 +147,7 @@ pub fn doctor() -> Out {
     for (bin, why) in [
         ("bpftrace", "kernel sensors"), ("hyprctl", "window control"), ("grim", "screenshots"),
         ("ydotool", "input injection"), ("tmux", "brain session"), ("claude", "the brain"),
-        ("snapper", "home snapshots"), ("nixos-rebuild", "generations"),
+        ("snapper", "home snapshots"), ("nixos-rebuild", "generations"), ("zenity", "resume/start-fresh dialog"),
     ] {
         let p = which(bin);
         check(bin, p.is_some(), p.map(|p| p.display().to_string()).unwrap_or(format!("missing — needed for {why}")));
