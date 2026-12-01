@@ -13,6 +13,7 @@ pub mod mem;
 pub mod nixos;
 pub mod session;
 pub mod system;
+pub mod ui;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -137,6 +138,13 @@ pub enum Cmd {
     },
     /// Check every TheOS component.
     Doctor,
+    /// Read (and drive) GUI apps as structured text via AT-SPI, instead of
+    /// screenshots and guessed coordinates. Only apps that implement the
+    /// accessibility interfaces show up (most GTK/Qt apps; not Wine/Proton).
+    Ui {
+        #[command(subcommand)]
+        cmd: ui::UiCmd,
+    },
 }
 
 pub type Out = anyhow::Result<Value>;
@@ -167,6 +175,7 @@ pub fn main() {
         Cmd::Hook => hook::run(),
         Cmd::Session { plan } => session::run(plan),
         Cmd::Doctor => system::doctor(),
+        Cmd::Ui { cmd } => ui::run(cmd),
     };
     match res {
         Ok(Value::Null) => {}
