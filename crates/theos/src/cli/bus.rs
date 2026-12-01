@@ -38,6 +38,23 @@ pub fn tell(text: &str) -> Out {
     Ok(json!({"ok": true}))
 }
 
+/// Arm the resume/start-fresh dialog for the next boot only. See
+/// `brain/resume-prompt.sh`: it consumes (deletes) this file the moment it
+/// runs, so it never fires on a later, unrelated boot.
+pub fn resume_arm(session_id: &str) -> Out {
+    let id = session_id.trim();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        bail!("not a plausible session id: {session_id:?}");
+    }
+    let path = crate::paths::resume_arm_file();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, id)?;
+    emit(Event::new("act.resume_arm").title("armed for next boot").text(format!("will offer to resume {id} on the next boot, once")));
+    Ok(json!({"ok": true, "path": path, "session_id": id}))
+}
+
 pub fn watch(kinds: Vec<String>, telemetry: bool) -> Out {
     let mut bus = Bus::connect()?;
     bus.call(&json!({"op": "subscribe", "kinds": kinds, "telemetry": telemetry}), None)?;
@@ -87,4 +104,29 @@ pub fn log(n: usize, kinds: Vec<String>, grep: Option<String>) -> Out {
 pub fn pause(op: &str) -> Out {
     let r = Bus::connect()?.call(&json!({"op": op}), Some(Duration::from_secs(5)))?;
     Ok(json!({"ok": true, "paused": r["paused"]}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_arm_rejects_implausible_ids() {
+        for bad in ["", "   ", "'; rm -rf /", "has spaces", "semi;colon"] {
+            assert!(resume_arm(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn resume_arm_accepts_a_real_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: this test doesn't run concurrently with anything else that
+        // reads THEOS_RESUME_ARM_FILE (no other test sets it).
+        unsafe { std::env::set_var("THEOS_RESUME_ARM_FILE", dir.path().join("resume-next")) };
+        let r = resume_arm("9e5c17c5-9417-47a8-984b-e1636a8c65a0").unwrap();
+        assert_eq!(r["ok"], true);
+        let written = std::fs::read_to_string(dir.path().join("resume-next")).unwrap();
+        assert_eq!(written, "9e5c17c5-9417-47a8-984b-e1636a8c65a0");
+        unsafe { std::env::remove_var("THEOS_RESUME_ARM_FILE") };
+    }
 }

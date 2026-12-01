@@ -104,15 +104,18 @@ fn spawn_browser(role: &str) -> Option<Child> {
         .ok()
 }
 
-fn spawn_terminal() -> Option<Child> {
+/// A foot window that waits for a tmux session to exist, then attaches —
+/// used for both the resident brain and the one-shot resume-prompt
+/// (different tmux sockets, different `app_id` so window-matching by class
+/// — e.g. `theos win close theos-brain` — can't confuse the two).
+fn attach_terminal(app_id: &str, sock: &str, sess: &str, waiting_message: &str) -> Option<Child> {
     let term = std::env::var("THEOS_TERMINAL").unwrap_or_else(|_| "foot".into());
-    let (sock, sess) = crate::paths::brain_tmux();
     let attach = format!(
-        "printf '\\033]2;TheOS · brain\\007'; echo 'Waiting for the brain…'; \
+        "printf '\\033]2;TheOS\\007'; echo {waiting_message:?}; \
          until tmux -L {sock} has-session -t {sess} 2>/dev/null; do sleep 1; done; \
          exec tmux -L {sock} attach -t {sess}"
     );
-    Command::new(term).args(["--app-id=theos-brain", "--font=monospace:size=12", "--", "sh", "-c", &attach]).spawn().ok()
+    Command::new(term).args([&format!("--app-id={app_id}"), "--font=monospace:size=12", "--", "sh", "-c", &attach]).spawn().ok()
 }
 
 fn spawn_ghost(output: &str) -> Option<Child> {
@@ -141,7 +144,21 @@ fn place(pid: u32, workspace: u32, fullscreen: bool) {
     emit(Event::new("sys.warn").title("session").text(format!("window for pid {pid} never appeared")));
 }
 
+/// Which long-running Claude Code instance owns the main terminal window
+/// this boot: the resident brain (the default), or — for the one boot
+/// after `theos resume-arm` — the resume/start-fresh prompt instead. Never
+/// both; see `run()`.
+struct MainTerminal {
+    app_id: &'static str,
+    sock: &'static str,
+    sess: &'static str,
+    waiting_message: &'static str,
+}
+const BRAIN_TERMINAL: MainTerminal = MainTerminal { app_id: "theos-brain", sock: "brain", sess: "brain", waiting_message: "Waiting for the brain…" };
+const RESUME_TERMINAL: MainTerminal = MainTerminal { app_id: "theos-resume", sock: "resume", sess: "resume", waiting_message: "Waiting…" };
+
 struct Session {
+    main: MainTerminal,
     terminal: Option<Child>,
     cockpits: Vec<Child>,
     ghosts: Vec<Child>,
@@ -169,7 +186,7 @@ impl Session {
             let _ = c.wait();
         }
         if self.terminal.as_mut().is_none_or(|t| t.try_wait().ok().flatten().is_some()) {
-            self.terminal = spawn_terminal();
+            self.terminal = attach_terminal(self.main.app_id, self.main.sock, self.main.sess, self.main.waiting_message);
             if let Some(t) = &self.terminal {
                 place(t.id(), 1, false);
             }
@@ -218,8 +235,14 @@ pub fn run(plan_only: bool) -> Out {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    let _ = super::run_cmd("systemctl", &["--user", "start", "theos-brain.service"]);
-    let mut s = Session { terminal: None, cockpits: vec![], ghosts: vec![] };
+    // Never start both: a session armed with `theos resume-arm` (one boot
+    // only — the script consumes the arm file the moment it runs) replaces
+    // the resident brain for that one boot, rather than adding a second
+    // Claude alongside it.
+    let armed = crate::paths::resume_arm_file().exists();
+    let service = if armed { "theos-resume-prompt.service" } else { "theos-brain.service" };
+    let _ = super::run_cmd("systemctl", &["--user", "start", service]);
+    let mut s = Session { main: if armed { RESUME_TERMINAL } else { BRAIN_TERMINAL }, terminal: None, cockpits: vec![], ghosts: vec![] };
     s.apply()?;
 
     // Re-layout on hotplug.

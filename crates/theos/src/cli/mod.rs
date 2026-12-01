@@ -78,6 +78,13 @@ pub enum Cmd {
     Answer { ask_id: u64, answer: Vec<String> },
     /// Type a message into Claude's session (for humans; bound to Super+M).
     Tell { text: Vec<String> },
+    /// Arm a dialog ("resume this session, or start fresh?") for the next
+    /// boot only — for reboots this exact Claude instance triggers itself.
+    /// Replaces the resident brain for that one boot; never both at once.
+    ResumeArm {
+        /// This conversation's own session id (from its transcript path).
+        session_id: String,
+    },
     /// Stream events as JSON lines.
     Watch {
         /// Kind prefixes to include (repeatable), e.g. -k kernel. -k brain.
@@ -162,6 +169,7 @@ pub fn main() {
         Cmd::Ask { question, choices, timeout } => bus::ask(&question.join(" "), choices, timeout),
         Cmd::Answer { ask_id, answer } => bus::answer(ask_id, &answer.join(" ")),
         Cmd::Tell { text } => bus::tell(&text.join(" ")),
+        Cmd::ResumeArm { session_id } => bus::resume_arm(&session_id),
         Cmd::Watch { kinds, telemetry } => bus::watch(kinds, telemetry),
         Cmd::Log { n, kinds, grep } => bus::log(n, kinds, grep),
         Cmd::Pause => bus::pause("pause"),

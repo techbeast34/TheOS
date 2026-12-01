@@ -46,3 +46,11 @@ pub fn brain_unit() -> String {
 pub fn brain_tmux() -> (String, String) {
     (env_or("THEOS_TMUX_SOCKET", "brain"), env_or("THEOS_TMUX_SESSION", "brain"))
 }
+
+/// Where `theos resume-arm` leaves a session id for `theos session` to find
+/// on the next boot. Consumed (deleted) by `brain/resume-prompt.sh` the
+/// moment it runs — a hit here means "not yet consumed this boot."
+pub fn resume_arm_file() -> PathBuf {
+    let home = env_or("HOME", "/home/claude");
+    env_or("THEOS_RESUME_ARM_FILE", &format!("{home}/.config/theos/resume-next")).into()
+}
