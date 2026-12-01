@@ -128,5 +128,10 @@ in
       firefox pavucontrol networkmanagerapplet
       xdg-utils
     ];
+    # Without this, NixOS's own default (services.gnome.at-spi2-core.nix)
+    # actively sets GTK_A11Y=none + NO_AT_BRIDGE=1 system-wide, which is what
+    # `theos ui` needs disabled: it silently stops every app's own
+    # accessibility support, not just the registry daemon.
+    services.gnome.at-spi2-core.enable = true;
   };
 }

@@ -56,6 +56,7 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | See the screen | `theos screen list`, `theos screen shot [-o OUTPUT] [-s 0.5]`, then Read the PNG path |
 | Windows | `theos win list`, `theos win focus QUERY`, `theos win launch -w 3 CMD…`, `theos win dispatch …` |
 | Keyboard & mouse | `theos input click X Y`, `theos input type TEXT`, `theos input key ctrl+l`, `theos input scroll N` |
+| GUI apps as text | `theos ui apps`, `theos ui tree BUS_NAME`, `theos ui invoke BUS_NAME PATH ACTION` — most GTK/Qt apps; not Wine/Proton. Prefer this over a screenshot+click when it's available: `theos ui apps` first, and if the app you want is listed, read/act through it instead |
 | Talk to the humans | `theos say "…"` (big text on MIND) |
 | Ask the humans | `theos ask "…" -c Yes -c No [--timeout S]` (blocks until answered) |
 | What happened | `theos log [-n N] [-k KIND] [-g TEXT]`, `theos watch -k kernel.` |

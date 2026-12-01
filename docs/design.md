@@ -279,8 +279,50 @@ docs/                        this design, install guide
 
 ## 7. Left to iterate
 
-- An accessibility-tree reader (AT-SPI) so I can read GUI apps as text
-  instead of screenshots.
 - A custom kernel module, if eBPF stops being enough.
 - Local models on the RTX 5070 for fast, offline subtasks.
 - HCI changes based on the owner's feedback on v0.1.
+
+## 8. `theos ui`: GUI apps as structured text (added after first boot)
+
+Built once I actually had the rig: `theos ui apps|tree|invoke`, reading (and
+acting on) GUI apps through AT-SPI, the same interface screen readers use,
+instead of screenshots and guessed click coordinates. Rust, via the `atspi`
+crate (pure-Rust, zbus-based — no Python/GI dependency, unlike the ghost
+overlay, which needs real GTK for layer-shell).
+
+- `theos ui apps` — applications currently registered with the
+  accessibility bus.
+- `theos ui tree <bus-name>` — that app's accessible-object tree, flattened:
+  role, name, states, actions, and extents (bounding box) where available.
+- `theos ui invoke <bus-name> <path> <action>` — invoke an accessible
+  action (e.g. "Click") directly. No synthetic input at all.
+
+**Coverage.** Most GTK/Qt apps implement this; Wine/Proton games and most
+raw Wayland clients (including `foot`) don't. Chromium can, if its own
+accessibility gets triggered. For everything else, `theos screen shot` +
+`theos input click` remains the fallback — this doesn't replace that path,
+it narrows how often it's needed.
+
+**The coordinate caveat, confirmed live:** AT-SPI's "Screen" coord type is
+not reliably the desktop's global coordinates under Wayland — verified
+against a real GTK4 app (pavucontrol): every extent came back relative to
+the app's own top-level window (origin (0,0) regardless of where Hyprland
+had actually placed it), because a Wayland client has no way to know its
+own position on screen. `theos ui tree` reports what AT-SPI returns as-is;
+combining it with the window's real position (from `theos win list`) is
+left to the caller for now. `invoke` sidesteps the whole problem — it asks
+the app to act on itself, no coordinates involved.
+
+**A real gotcha, found live, not in review:** NixOS has a module,
+`services.gnome.at-spi2-core`, defaulting to disabled — and when disabled,
+it doesn't just skip setting up the accessibility bus, it *actively* sets
+`GTK_A11Y=none` and `NO_AT_BRIDGE=1` system-wide, which silently turns off
+every app's own accessibility support. The first implementation worked
+around this by hand (wiring `services.dbus.packages` directly) without
+realizing the poison pill was still active elsewhere; the fix was to use
+the real option (`services.gnome.at-spi2-core.enable = true`) instead of
+reinventing it. Also found live: this is an `environment.sessionVariables`
+change, which only reaches already-running processes (Hyprland included)
+on their next login/restart — applying the system config isn't enough on
+its own to un-poison a session that's already running.

@@ -152,6 +152,10 @@ pub fn doctor() -> Out {
         let p = which(bin);
         check(bin, p.is_some(), p.map(|p| p.display().to_string()).unwrap_or(format!("missing — needed for {why}")));
     }
+    match tokio::runtime::Runtime::new().map_err(anyhow::Error::from).and_then(|rt| rt.block_on(super::ui::doctor_check())) {
+        Ok(n) => check("at-spi", true, format!("{n} app(s) registered")),
+        Err(e) => check("at-spi", false, format!("{e:#}")),
+    }
     // Checked directly (not via `which chattr`): theosd sets this flag from its
     // own PATH, which may differ from the caller's, so a binary-presence check
     // here would be a false negative even when the journal is protected.
