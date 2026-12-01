@@ -27,9 +27,14 @@ pub fn http_addr() -> String {
     env_or("THEOS_HTTP", "127.0.0.1:7700")
 }
 
-/// Config directory (monitor roles, etc.).
-pub fn config_dir() -> PathBuf {
-    env_or("THEOS_CONFIG", "/etc/theos").into()
+/// Per-output monitor role overrides, written by the NixOS module.
+///
+/// Deliberately *not* under /etc/theos: that directory is the flake, a git
+/// repository Claude owns, and a NixOS-managed file placed inside it would
+/// be rewritten on every `nixos-rebuild switch`, leaving stray build
+/// artifacts in the repo's working tree.
+pub fn monitors_file() -> PathBuf {
+    env_or("THEOS_MONITORS_FILE", "/etc/theos-monitors.json").into()
 }
 
 /// Name of the systemd unit whose cgroup holds the brain (Claude Code).

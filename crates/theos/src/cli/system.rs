@@ -147,10 +147,21 @@ pub fn doctor() -> Out {
     for (bin, why) in [
         ("bpftrace", "kernel sensors"), ("hyprctl", "window control"), ("grim", "screenshots"),
         ("ydotool", "input injection"), ("tmux", "brain session"), ("claude", "the brain"),
-        ("snapper", "home snapshots"), ("chattr", "append-only journal"), ("nixos-rebuild", "generations"),
+        ("snapper", "home snapshots"), ("nixos-rebuild", "generations"),
     ] {
         let p = which(bin);
         check(bin, p.is_some(), p.map(|p| p.display().to_string()).unwrap_or(format!("missing — needed for {why}")));
+    }
+    // Checked directly (not via `which chattr`): theosd sets this flag from its
+    // own PATH, which may differ from the caller's, so a binary-presence check
+    // here would be a false negative even when the journal is protected.
+    match crate::daemon::journal_files().last() {
+        Some(f) => match probe::is_append_only(f) {
+            Some(true) => check("journal-append-only", true, f.display().to_string()),
+            Some(false) => check("journal-append-only", false, format!("{} is NOT append-only", f.display())),
+            None => check("journal-append-only", false, format!("{}: filesystem doesn't report the attribute", f.display())),
+        },
+        None => check("journal-append-only", true, "no journal file yet".into()),
     }
     let ydo = std::env::var("YDOTOOL_SOCKET").unwrap_or("/run/ydotoold/socket".into());
     check("ydotoold", std::path::Path::new(&ydo).exists(), ydo);

@@ -11,18 +11,20 @@ in
   config = lib.mkIf cfg.enable {
     boot.loader.systemd-boot.configurationLimit = lib.mkDefault 40;
 
+    # mkDefault throughout: a host (e.g. one running off USB flash, where
+    # frequent small writes cost more) can override the interval and limits.
     services.snapper = lib.mkIf cfg.snapshots {
-      snapshotInterval = "hourly";
-      cleanupInterval = "1d";
+      snapshotInterval = lib.mkDefault "hourly";
+      cleanupInterval = lib.mkDefault "1d";
       configs.home = {
         SUBVOLUME = "/home";
         ALLOW_GROUPS = [ "theos" ];
         TIMELINE_CREATE = true;
         TIMELINE_CLEANUP = true;
-        TIMELINE_LIMIT_HOURLY = 24;
-        TIMELINE_LIMIT_DAILY = 14;
-        TIMELINE_LIMIT_WEEKLY = 4;
-        NUMBER_LIMIT = 50;
+        TIMELINE_LIMIT_HOURLY = lib.mkDefault 24;
+        TIMELINE_LIMIT_DAILY = lib.mkDefault 14;
+        TIMELINE_LIMIT_WEEKLY = lib.mkDefault 4;
+        NUMBER_LIMIT = lib.mkDefault 50;
       };
     };
 
