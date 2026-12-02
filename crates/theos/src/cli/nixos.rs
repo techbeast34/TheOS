@@ -79,6 +79,41 @@ fn stream(title: &str, prog: &str, args: &[&str]) -> Result<(bool, Vec<String>)>
     Ok((ok, tail.split_off(skip)))
 }
 
+/// check name → ok, from `theos doctor`.
+fn health() -> std::collections::BTreeMap<String, bool> {
+    super::system::doctor().ok()
+        .and_then(|d| d["checks"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| Some((c["check"].as_str()?.to_string(), c["ok"].as_bool()?)))
+        .collect()
+}
+
+/// Checks that were green before and red after.
+pub fn regressions(before: &std::collections::BTreeMap<String, bool>, after: &std::collections::BTreeMap<String, bool>) -> Vec<String> {
+    before.iter().filter(|(k, ok)| **ok && !after.get(*k).copied().unwrap_or(false)).map(|(k, _)| k.clone()).collect()
+}
+
+/// After a switch: give restarted services a moment, then compare health.
+/// On 2026-12-01 a switch died mid-activation and left theosd stopped for
+/// hours; nothing noticed, because nothing looked.
+fn post_check(before: &std::collections::BTreeMap<String, bool>) -> Value {
+    let mut after = health();
+    for _ in 0..10 {
+        if regressions(before, &after).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        after = health();
+    }
+    let r = regressions(before, &after);
+    if !r.is_empty() {
+        emit(Event::new("sys.warn").title("Update broke something")
+            .text(format!("After the system update these checks went red: {}. Claude: `theos doctor`.", r.join(", "))));
+    }
+    json!({"ok": r.is_empty(), "regressions": r})
+}
+
 pub fn gen(cmd: GenCmd) -> Out {
     match cmd {
         GenCmd::List => {
@@ -91,6 +126,7 @@ pub fn gen(cmd: GenCmd) -> Out {
             Ok(json!({"current": cur, "generations": g}))
         }
         GenCmd::Switch { flake, boot } => {
+            let health_before = (!boot).then(health);
             let before = crate::probe::nixos_generation();
             let verb = if boot { "boot" } else { "switch" };
             emit(Event::new("act.gen").title("REBUILDING SYSTEM").text(format!("nixos-rebuild {verb} --flake {flake}")));
@@ -98,14 +134,17 @@ pub fn gen(cmd: GenCmd) -> Out {
             let after = crate::probe::nixos_generation();
             emit(Event::new("act.gen").title(if ok { "system rebuilt" } else { "REBUILD FAILED" })
                 .text(format!("generation {before:?} → {after:?}")).data(json!({"ok": ok})));
-            Ok(json!({"ok": ok, "from": before, "to": after, "tail": tail}))
+            let post = health_before.map(|b| post_check(&b));
+            Ok(json!({"ok": ok, "from": before, "to": after, "health": post, "tail": tail}))
         }
         GenCmd::Rollback => {
+            let health_before = health();
             let before = crate::probe::nixos_generation();
             let (ok, tail) = stream("rollback", "nixos-rebuild", &["switch", "--rollback"])?;
             let after = crate::probe::nixos_generation();
             emit(Event::new("act.gen").title("ROLLBACK").text(format!("generation {before:?} → {after:?}")).data(json!({"ok": ok})));
-            Ok(json!({"ok": ok, "from": before, "to": after, "tail": tail}))
+            let post = post_check(&health_before);
+            Ok(json!({"ok": ok, "from": before, "to": after, "health": post, "tail": tail}))
         }
         GenCmd::Diff { from, to } => {
             let gens = generations();
@@ -132,5 +171,19 @@ pub fn snap(cmd: SnapCmd) -> Out {
             emit(Event::new("act.snap").title("snapshot").text(format!("/home snapshot #{} — {label}", n.trim())));
             Ok(json!({"ok": true, "number": n.trim().parse::<u64>().ok(), "label": label}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn regressions_are_green_to_red_only() {
+        let b = BTreeMap::from([("theosd".to_string(), true), ("brain-session".to_string(), false), ("nvidia".to_string(), true)]);
+        let a = BTreeMap::from([("theosd".to_string(), false), ("brain-session".to_string(), false)]);
+        assert_eq!(regressions(&b, &a), vec!["nvidia".to_string(), "theosd".to_string()]);
+        assert!(regressions(&b, &b).is_empty());
     }
 }
