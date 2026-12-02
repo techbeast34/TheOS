@@ -184,13 +184,49 @@ pub fn doctor() -> Out {
         Ok(d) => check("pause-covers-claude", true, d),
         Err(e) => check("pause-covers-claude", false, format!("{e:#}")),
     }
+    let (ok, d) = rollback_targets(std::path::Path::new("/nix/var/nix/profiles/system"));
+    check("rollback-targets", ok, d);
     let ok = checks.iter().all(|c| c["ok"] == true);
     Ok(json!({"ok": ok, "checks": checks}))
+}
+
+/// The owner's rule: always keep the newest 5 system generations to roll
+/// back to (brain/prune-generations.sh enforces it at GC time). Fewer than
+/// 5 is only fine on a young install that never had more.
+pub fn rollback_targets(profile: &std::path::Path) -> (bool, String) {
+    let (Some(dir), Some(name)) = (profile.parent(), profile.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+        return (false, "bad profile path".into());
+    };
+    let mut gens: Vec<u32> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&format!("{name}-"))?.strip_suffix("-link")?.parse().ok())
+        .collect();
+    gens.sort();
+    let (n, newest) = (gens.len(), gens.last().copied().unwrap_or(0));
+    let ok = n >= 5 || newest as usize == n;
+    let detail = if ok {
+        format!("{n} generation(s) kept, newest {newest}")
+    } else {
+        format!("only {n} generation(s) kept ({gens:?}) but up to {newest} existed: fewer than 5 rollback targets")
+    };
+    (ok, detail)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_targets_rule() {
+        let mk = |gens: &[u32]| {
+            let d = tempfile::tempdir().unwrap();
+            for g in gens { std::os::unix::fs::symlink("/x", d.path().join(format!("system-{g}-link"))).unwrap(); }
+            let r = rollback_targets(&d.path().join("system"));
+            (r, d)
+        };
+        assert!(mk(&[1, 2, 3]).0 .0);               // young install
+        assert!(mk(&[27, 28, 29, 30, 31]).0 .0);    // five kept
+        assert!(!mk(&[30, 31]).0 .0);               // pruned too far
+    }
     #[test]
     fn signals() {
         assert_eq!(signal_number("KILL").unwrap(), 9);
