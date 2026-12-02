@@ -54,6 +54,10 @@ pub struct Mon {
 pub fn parse_monitors(all: &Value) -> (Vec<Mon>, Vec<Value>) {
     let mut real = vec![];
     let mut mirrors = vec![];
+    // mirrorOf is a monitor id ("1"), not a name.
+    let name_of = |id: &str| all.as_array().into_iter().flatten()
+        .find(|m| m["id"].as_i64().map(|i| i.to_string()).as_deref() == Some(id))
+        .and_then(|m| m["name"].as_str()).unwrap_or(id).to_string();
     for m in all.as_array().into_iter().flatten() {
         let name = m["name"].as_str().unwrap_or_default().to_string();
         let mirror_of = m["mirrorOf"].as_str().unwrap_or("none");
@@ -61,7 +65,7 @@ pub fn parse_monitors(all: &Value) -> (Vec<Mon>, Vec<Value>) {
             continue;
         }
         if mirror_of != "none" && !mirror_of.is_empty() {
-            mirrors.push(json!({"name": name, "description": m["description"], "mirror_of": mirror_of}));
+            mirrors.push(json!({"name": name, "description": m["description"], "mirror_of": name_of(mirror_of)}));
             continue;
         }
         let scale = m["scale"].as_f64().unwrap_or(1.0).max(0.1);
@@ -346,9 +350,9 @@ mod tests {
     #[test]
     fn parses_hyprctl_and_skips_mirrors() {
         let all = json!([
-            {"name": "DP-4", "description": "LG", "width": 2560, "height": 1440, "refreshRate": 143.97, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "none", "disabled": false},
+            {"id": 1, "name": "DP-4", "description": "LG", "width": 2560, "height": 1440, "refreshRate": 143.97, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "none", "disabled": false},
             {"name": "DP-5", "description": "Lenovo", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 2560, "y": 0, "scale": 1.25, "transform": 1, "mirrorOf": "none", "disabled": false},
-            {"name": "HDMI-A-2", "description": "Elgato", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "DP-4", "disabled": false}
+            {"name": "HDMI-A-2", "description": "Elgato", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "1", "disabled": false}
         ]);
         let (real, mirrors) = parse_monitors(&all);
         assert_eq!(real.len(), 2);
