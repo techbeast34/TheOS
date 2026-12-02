@@ -56,6 +56,10 @@ pub fn statusline() -> Out {
     if v.is_object() {
         v["saved_at"] = json!(chrono::Utc::now().timestamp());
         let path = status_file();
+        let prev: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        if let Some(msg) = crossed(&prev, &v) {
+            warn(&msg);
+        }
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, serde_json::to_vec(&v)?).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
@@ -63,6 +67,42 @@ pub fn statusline() -> Out {
     }
     println!("{}", status_line(&v));
     Ok(Value::Null)
+}
+
+const THRESHOLDS: [f64; 2] = [80.0, 95.0];
+
+/// A warning if this update pushed a usage limit past 80% or 95%. Compared
+/// within the same reset window only: a new window starts from 0.
+fn crossed(prev: &Value, now: &Value) -> Option<String> {
+    let mut hit: Option<(f64, &str, i64, f64)> = None;
+    for (key, label) in [("five_hour", "5-hour"), ("seven_day", "weekly")] {
+        let (p, n) = (&prev["rate_limits"][key], &now["rate_limits"][key]);
+        let Some(np) = n["used_percentage"].as_f64() else { continue };
+        let reset = n["resets_at"].as_i64().unwrap_or(0);
+        let pp = if p["resets_at"].as_i64() == Some(reset) { p["used_percentage"].as_f64().unwrap_or(0.0) } else { 0.0 };
+        for t in THRESHOLDS {
+            if pp < t && np >= t && hit.is_none_or(|h| t > h.0) {
+                hit = Some((t, label, reset, np));
+            }
+        }
+    }
+    let (t, label, reset, np) = hit?;
+    let advice = if t >= 95.0 {
+        "Stop starting new work: commit or checkpoint now, update ~/notes/machine.md, and `theos wake limit` with what's left."
+    } else {
+        "Finish the current change rather than starting a new one, and keep ~/notes/machine.md current."
+    };
+    Some(format!("[TheOS] Usage warning: {label} limit at {np:.0}% (resets {}). {advice}", hhmm(reset)))
+}
+
+/// Put the warning on the bus (cockpit) and type it into my own session,
+/// if I'm running in tmux (the brain or resume service): otherwise the
+/// message would land in whichever Claude the brain tmux holds.
+fn warn(msg: &str) {
+    emit(Event::new("sys.warn").title("Claude usage").text(msg));
+    if std::env::var_os("TMUX").is_some() {
+        let _ = super::bus::tell(msg);
+    }
 }
 
 /// For theosd (root): Claude's usage limits from the newest saved status
@@ -263,6 +303,22 @@ mod tests {
         let out = "  Original form: 11:12\nNormalized form: *-*-* 11:12:00\n    Next elapse: Wed 2026-12-02 11:12:00 EST\n       (in UTC): Wed 2026-12-02 16:12:00 UTC\n       From now: 1h 55min left\n";
         assert_eq!(next_elapse_utc(out), Some(1796227920));
         assert_eq!(next_elapse_utc("garbage"), None);
+    }
+
+    #[test]
+    fn warns_once_per_threshold_per_window() {
+        let st = |p: f64, r: i64| json!({"rate_limits": {"five_hour": {"used_percentage": p, "resets_at": r}}});
+        assert!(crossed(&st(70.0, 1), &st(79.0, 1)).is_none());
+        assert!(crossed(&st(79.0, 1), &st(81.0, 1)).unwrap().contains("5-hour limit at 81%"));
+        assert!(crossed(&st(81.0, 1), &st(85.0, 1)).is_none());
+        assert!(crossed(&st(90.0, 1), &st(96.0, 1)).unwrap().contains("Stop starting"));
+        // Jumped past both at once: the stronger warning.
+        assert!(crossed(&st(10.0, 1), &st(97.0, 1)).unwrap().contains("Stop starting"));
+        // New window: the old 90% doesn't count.
+        assert!(crossed(&st(90.0, 1), &st(82.0, 2)).is_some());
+        assert!(crossed(&Value::Null, &st(50.0, 2)).is_none());
+        let wk = json!({"rate_limits": {"seven_day": {"used_percentage": 80.0, "resets_at": 5}}});
+        assert!(crossed(&Value::Null, &wk).unwrap().contains("weekly"));
     }
 
     #[test]
