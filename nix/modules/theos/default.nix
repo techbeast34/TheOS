@@ -99,6 +99,8 @@ in
     }];
 
     environment.etc."theos-monitors.json".text = builtins.toJSON (cfg.monitors // lib.mapAttrs (_: _: "mirror") cfg.mirrors);
+    # Read by `theos session` to re-point a mirror whose source is missing.
+    environment.etc."theos-mirrors.json".text = builtins.toJSON cfg.mirrors;
 
     systemd.services.theosd = {
       description = "TheOS daemon: journal, sensors, cockpit";

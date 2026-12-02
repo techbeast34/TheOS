@@ -93,6 +93,22 @@ fn outputs_left_to_right() -> Result<Vec<String>> {
     Ok(m.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect())
 }
 
+/// Hyprland monitor rule for a mirror output: its configured source when
+/// that's connected, else the first real output, so the capture card keeps
+/// showing the cockpit instead of becoming an empty extra screen (seen
+/// 2026-12-02 when the LG dropped off after a suspend). None if there's
+/// nothing to mirror.
+pub fn mirror_rule(output: &str, cfg: &Value, real: &[String]) -> Option<String> {
+    let want = cfg["source"].as_str();
+    let source = want.filter(|s| real.iter().any(|r| r == s)).or_else(|| real.first().map(String::as_str))?;
+    let mode = cfg["mode"].as_str().unwrap_or("preferred");
+    Some(format!("{output},{mode},auto,1,mirror,{source}"))
+}
+
+fn mirrors() -> Value {
+    std::fs::read_to_string(crate::paths::mirrors_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+}
+
 fn cockpit_url(role: &str) -> String {
     format!("http://{}/?role={role}", crate::paths::http_addr())
 }
@@ -197,6 +213,21 @@ impl Session {
         let slots = plan(&outs, &overrides());
         let roles: HashMap<_, _> = slots.iter().map(|s| (s.output.clone(), s.role.clone())).collect();
         let _ = std::fs::write(roles_file(), serde_json::to_string(&roles)?);
+
+        // Re-point every connected mirror output at its source, or at a
+        // connected fallback if the source is gone. Covers both directions:
+        // the source disappearing, and it coming back (a mirrored output
+        // isn't listed in `monitors`, so check `monitors all`).
+        let real: Vec<String> = slots.iter().filter(|s| s.role != "mirror").map(|s| s.output.clone()).collect();
+        let connected: Vec<String> = hypr(&["monitors", "all"]).ok().and_then(|m| m.as_array().cloned()).unwrap_or_default()
+            .iter().filter_map(|m| m["name"].as_str().map(String::from)).collect();
+        if let Some(mcfg) = mirrors().as_object() {
+            for (out, cfg) in mcfg.iter().filter(|(o, _)| connected.contains(o)) {
+                if let Some(rule) = mirror_rule(out, cfg, &real) {
+                    let _ = super::run_cmd("hyprctl", &["keyword", "monitor", &rule]);
+                }
+            }
+        }
 
         // Bind workspaces to monitors.
         for s in slots.iter().filter(|s| s.role != "mirror") {
@@ -404,6 +435,17 @@ mod tests {
         let mut c = children(d.path(), 100);
         c.sort();
         assert_eq!(c, vec![(103, "chromium".to_string()), (104, "foot".to_string())]);
+    }
+
+    #[test]
+    fn mirror_falls_back_when_source_missing() {
+        let cfg = json!({"source": "DP-4", "mode": "1920x1080@60"});
+        let both = vec!["DP-4".to_string(), "DP-5".to_string()];
+        assert_eq!(mirror_rule("HDMI-A-2", &cfg, &both).unwrap(), "HDMI-A-2,1920x1080@60,auto,1,mirror,DP-4");
+        let lg_gone = vec!["DP-5".to_string()];
+        assert_eq!(mirror_rule("HDMI-A-2", &cfg, &lg_gone).unwrap(), "HDMI-A-2,1920x1080@60,auto,1,mirror,DP-5");
+        assert!(mirror_rule("HDMI-A-2", &cfg, &[]).is_none());
+        assert_eq!(mirror_rule("HDMI-A-2", &Value::Null, &lg_gone).unwrap(), "HDMI-A-2,preferred,auto,1,mirror,DP-5");
     }
 
     #[test]
