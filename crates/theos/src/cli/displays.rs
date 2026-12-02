@@ -34,6 +34,8 @@ pub const CONFIRM_S: u64 = 15;
 
 /// Output name → top-left corner in the layout.
 pub type Layout = BTreeMap<String, (i64, i64)>;
+/// Output name → pinned cockpit role (outputs left out get roles left to right).
+pub type Roles = BTreeMap<String, String>;
 
 /// A real (non-mirror) monitor as Hyprland reports it.
 #[derive(Clone, Debug, PartialEq)]
@@ -164,12 +166,46 @@ pub fn saved() -> Layout {
         .collect()
 }
 
-fn save(layout: &Layout) -> Result<()> {
+pub fn saved_roles() -> Roles {
+    let v: Value = std::fs::read(crate::paths::layout_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    v.as_object().into_iter().flatten()
+        .filter_map(|(n, p)| Some((n.clone(), p["role"].as_str()?.to_string())))
+        .collect()
+}
+
+/// Roles a human may pin for `n` monitors, and the pins parsed from the panel
+/// ("auto" or missing = not pinned). Each role at most once.
+pub fn check_roles(d: &Value, mons: &[Mon]) -> Result<Roles> {
+    let allowed = super::session::default_roles(mons.len());
+    let mut out = Roles::new();
+    for (n, r) in d.as_object().into_iter().flatten() {
+        let Some(r) = r.as_str().filter(|r| *r != "auto") else { continue };
+        if !mons.iter().any(|m| &m.name == n) {
+            bail!("unknown monitor {n}");
+        }
+        if !allowed.contains(&r) {
+            bail!("{r} isn't a role with {} monitor(s)", mons.len());
+        }
+        if r != "vitals" && out.values().any(|v| v == r) {
+            bail!("two screens can't both be {}", r.to_uppercase());
+        }
+        out.insert(n.clone(), r.to_string());
+    }
+    Ok(out)
+}
+
+fn save(layout: &Layout, roles: &Roles) -> Result<()> {
     let path = crate::paths::layout_file();
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let v: serde_json::Map<String, Value> = layout.iter().map(|(n, (x, y))| (n.clone(), json!({"x": x, "y": y}))).collect();
+    let v: serde_json::Map<String, Value> = layout.iter().map(|(n, (x, y))| {
+        let mut e = json!({"x": x, "y": y});
+        if let Some(r) = roles.get(n) {
+            e["role"] = json!(r);
+        }
+        (n.clone(), e)
+    }).collect();
     std::fs::write(&path, serde_json::to_vec_pretty(&v)?)?;
     Ok(())
 }
@@ -195,17 +231,19 @@ pub fn apply_saved() {
 fn report(pending: Option<u64>, note: &str) {
     let roles = super::session::current_roles().unwrap_or_default();
     let (mons, mirrors) = current().unwrap_or_default();
+    let pins = saved_roles();
     let list: Vec<Value> = mons.iter().map(|m| json!({
         "name": m.name, "description": m.description, "w": m.w, "h": m.h, "x": m.x, "y": m.y,
-        "mode": m.mode, "role": roles.get(&m.name),
+        "mode": m.mode, "role": roles.get(&m.name), "pinned": pins.get(&m.name),
     })).collect();
+    let choices = super::session::default_roles(mons.len());
     let text = if note.is_empty() {
         mons.iter().map(|m| format!("{} at {},{}", m.name, m.x, m.y)).collect::<Vec<_>>().join(", ")
     } else {
         note.to_string()
     };
     emit(Event::new("sys.displays").title("Displays").text(text)
-        .data(json!({"monitors": list, "mirrors": mirrors, "pending_s": pending, "note": note})));
+        .data(json!({"monitors": list, "mirrors": mirrors, "role_choices": choices, "pending_s": pending, "note": note})));
 }
 
 fn identify(mons: &[Mon]) {
@@ -220,6 +258,7 @@ struct Pending {
     id: u64,
     previous: Layout,
     next: Layout,
+    roles: Roles,
 }
 
 /// Run inside `theos session`. `relayout` asks the session to re-plan the
@@ -264,11 +303,21 @@ fn handle(d: &Value, pending: &Arc<Mutex<Option<Pending>>>, id: u64, relayout: &
                 .map(|(n, p)| Ok((n.clone(), (p["x"].as_i64().context("x")?, p["y"].as_i64().context("y")?))))
                 .collect::<Result<_>>()?;
             let next = check(&want, &mons)?;
+            let roles = check_roles(&d["roles"], &mons)?;
+            let unmoved = mons.iter().all(|m| next.get(&m.name) == Some(&(m.x, m.y)));
+            if unmoved && pending.lock().unwrap().is_none() {
+                // Only roles changed: nothing on screen can get lost, so no countdown.
+                save(&next, &roles)?;
+                let _ = relayout.send(());
+                std::thread::sleep(Duration::from_millis(1500));
+                report(None, "Saved. The cockpit moved to the screens you chose.");
+                return Ok(());
+            }
             // A second Apply during the countdown keeps the original layout to go back to.
             let previous = pending.lock().unwrap().take().map(|p| p.previous)
                 .unwrap_or_else(|| mons.iter().map(|m| (m.name.clone(), (m.x, m.y))).collect());
             set_positions(&mons, &next);
-            *pending.lock().unwrap() = Some(Pending { id, previous, next });
+            *pending.lock().unwrap() = Some(Pending { id, previous, next, roles });
             std::thread::sleep(Duration::from_millis(300));
             report(Some(CONFIRM_S), &format!("Applied. Keep this layout? Reverting in {CONFIRM_S} s unless someone presses Keep."));
             let p = Arc::clone(pending);
@@ -285,10 +334,10 @@ fn handle(d: &Value, pending: &Arc<Mutex<Option<Pending>>>, id: u64, relayout: &
         }
         "keep" => {
             let p = pending.lock().unwrap().take().context("nothing to keep (the countdown ran out?)")?;
-            save(&p.next)?;
+            save(&p.next, &p.roles)?;
             let _ = relayout.send(());
             std::thread::sleep(Duration::from_millis(1500));
-            report(None, "Saved. Cockpit roles follow the new left-to-right order.");
+            report(None, "Saved.");
         }
         "revert" => {
             if let Some(p) = pending.lock().unwrap().take() {
@@ -307,7 +356,8 @@ pub fn list() -> Out {
     let (mons, mirrors) = current()?;
     let roles = super::session::current_roles().unwrap_or_default();
     let v: Vec<Value> = mons.iter().map(|m| json!({"name": m.name, "description": m.description, "x": m.x, "y": m.y, "w": m.w, "h": m.h, "role": roles.get(&m.name)})).collect();
-    let saved: BTreeMap<String, Value> = saved().into_iter().map(|(n, (x, y))| (n, json!({"x": x, "y": y}))).collect();
+    let pins = saved_roles();
+    let saved: BTreeMap<String, Value> = saved().into_iter().map(|(n, (x, y))| (n.clone(), json!({"x": x, "y": y, "role": pins.get(&n)}))).collect();
     Ok(json!({"monitors": v, "mirrors": mirrors, "saved": saved, "saved_file": crate::paths::layout_file()}))
 }
 
@@ -345,6 +395,15 @@ mod tests {
         assert!(check(&lay(&[("A", 0, 0), ("B", 2560, 1440)]), &ms).is_err());
         // Stacked vertically is fine.
         assert!(check(&lay(&[("A", 0, 0), ("B", 300, 1440)]), &ms).is_ok());
+    }
+
+    #[test]
+    fn role_pins() {
+        let ms = [mon("A", 10, 10), mon("B", 10, 10)];
+        assert_eq!(check_roles(&json!({"A": "desk", "B": "auto"}), &ms).unwrap(), Roles::from([("A".into(), "desk".into())]));
+        assert!(check_roles(&json!({"A": "desk", "B": "desk"}), &ms).is_err());
+        assert!(check_roles(&json!({"A": "hands"}), &ms).is_err()); // no HANDS with 2 screens
+        assert!(check_roles(&Value::Null, &ms).unwrap().is_empty());
     }
 
     #[test]

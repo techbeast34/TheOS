@@ -286,7 +286,7 @@ $("night").onclick = () => send({ type: "night" });
 // ── displays panel ──────────────────────────────────────────
 // Drag the monitors to match the desk. `theos session` does the moving
 // (via theosd, as human.displays) and answers with sys.displays events.
-const DSP = { open: false, mons: [], pos: {}, orig: {}, mirrors: [], pending: null, timer: null };
+const DSP = { open: false, mons: [], pos: {}, orig: {}, pins: {}, origPins: {}, choices: [], mirrors: [], pending: null, timer: null };
 const ROLE_LABEL = { mindhands: "MIND · HANDS", mind: "MIND", hands: "HANDS", desk: "DESK", vitals: "VITALS", all: "ALL" };
 const OPENS_PANEL = ["mind", "mindhands", "all"].includes(app.dataset.role);
 function displaysOpen() {
@@ -303,6 +303,9 @@ function displaysUpdate(d) {
   DSP.mons = d.monitors; DSP.mirrors = d.mirrors || [];
   DSP.orig = {}; DSP.mons.forEach((m) => (DSP.orig[m.name] = { x: m.x, y: m.y }));
   DSP.pos = JSON.parse(JSON.stringify(DSP.orig));
+  DSP.choices = d.role_choices || [];
+  DSP.origPins = {}; DSP.mons.forEach((m) => (DSP.origPins[m.name] = m.pinned || "auto"));
+  DSP.pins = { ...DSP.origPins };
   const err = d.note && !/^(Applied|Saved|Reverted|Nobody)/.test(d.note);
   $("displays-note").textContent = d.note || "";
   $("displays-note").className = "displays-note" + (err ? " err" : "");
@@ -321,7 +324,25 @@ function displaysUpdate(d) {
   $("displays-confirm").hidden = !DSP.pending; $("displays-main").hidden = !!DSP.pending;
   displaysRender();
 }
-function displaysChanged() { return DSP.mons.some((m) => DSP.pos[m.name].x !== DSP.orig[m.name].x || DSP.pos[m.name].y !== DSP.orig[m.name].y); }
+function displaysChanged() {
+  return DSP.mons.some((m) => DSP.pos[m.name].x !== DSP.orig[m.name].x || DSP.pos[m.name].y !== DSP.orig[m.name].y || DSP.pins[m.name] !== DSP.origPins[m.name]);
+}
+// Pinning a role on one screen takes it off any other screen that had it.
+function roleSelect(m) {
+  const sel = el("select", "mon-role-select");
+  sel.setAttribute("aria-label", `Cockpit role for ${m.name}`);
+  sel.title = "Which part of the cockpit this screen shows";
+  const auto = el("option", null, `Auto${m.role ? `: ${ROLE_LABEL[m.role] || m.role}` : ""}`);
+  auto.value = "auto"; sel.append(auto);
+  [...new Set(DSP.choices)].forEach((r) => { const o = el("option", null, ROLE_LABEL[r] || r.toUpperCase()); o.value = r; sel.append(o); });
+  sel.value = DSP.pins[m.name] || "auto";
+  sel.onchange = () => {
+    if (sel.value !== "auto" && sel.value !== "vitals") DSP.mons.forEach((o) => { if (o.name !== m.name && DSP.pins[o.name] === sel.value) DSP.pins[o.name] = "auto"; });
+    DSP.pins[m.name] = sel.value;
+    displaysRender();
+  };
+  return sel;
+}
 function displaysView() {
   const st = $("displays-stage"), pad = 24;
   const xs = DSP.mons.flatMap((m) => [DSP.pos[m.name].x, DSP.pos[m.name].x + m.w]);
@@ -329,7 +350,7 @@ function displaysView() {
   const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
   // Leave room to drag a screen to any side.
   const big = Math.max(...DSP.mons.map((m) => Math.max(m.w, m.h)));
-  const W = x1 - x0 + big, H = y1 - y0 + big * 0.6;
+  const W = x1 - x0 + big * 0.5, H = y1 - y0 + big * 0.25;
   const k = Math.min((st.clientWidth - 2 * pad) / W, (st.clientHeight - 2 * pad) / H);
   const ox = (st.clientWidth - (x1 - x0) * k) / 2 - x0 * k, oy = (st.clientHeight - (y1 - y0) * k) / 2 - y0 * k;
   return { k, ox, oy };
@@ -351,6 +372,11 @@ function displaysRender() {
     b.onpointerdown = (e) => displaysDrag(e, m, b);
     b.onkeydown = (e) => displaysKey(e, m);
     return b;
+  }));
+  $("displays-roles").replaceChildren(...(DSP.choices.length > 1 ? DSP.mons : []).map((m) => {
+    const l = el("label", "displays-role");
+    l.append(el("span", null, `${m.name} shows`), roleSelect(m));
+    return l;
   }));
   $("displays-apply").disabled = !displaysChanged();
 }
@@ -409,7 +435,7 @@ $("displays-close").onclick = displaysClose;
 $("displays-identify").onclick = () => send({ type: "displays", op: "identify" });
 $("displays-apply").onclick = () => {
   $("displays-note").textContent = "Applying…"; $("displays-note").className = "displays-note";
-  send({ type: "displays", op: "apply", layout: DSP.pos });
+  send({ type: "displays", op: "apply", layout: DSP.pos, roles: DSP.pins });
 };
 $("displays-keep").onclick = () => send({ type: "displays", op: "keep" });
 $("displays-revert").onclick = () => send({ type: "displays", op: "revert" });
