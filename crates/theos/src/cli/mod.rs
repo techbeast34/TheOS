@@ -8,6 +8,7 @@
 
 pub mod bus;
 pub mod desktop;
+pub mod health;
 pub mod hook;
 pub mod limits;
 pub mod mem;
@@ -161,6 +162,11 @@ pub enum Cmd {
     },
     /// Check every TheOS component.
     Doctor,
+    /// Desktop health: crash / safe-mode status, and deliberate recovery.
+    Desktop {
+        #[command(subcommand)]
+        cmd: health::DesktopCmd,
+    },
     /// Claude Code's status-line command: saves session JSON (incl. usage limits), prints one line.
     Statusline,
     /// My usage limits (5-hour and weekly), as last reported by Claude Code.
@@ -209,6 +215,7 @@ pub fn main() {
         Cmd::Hook => hook::run(),
         Cmd::Session { plan } => session::run(plan),
         Cmd::Doctor => system::doctor(),
+        Cmd::Desktop { cmd } => health::run(cmd),
         Cmd::Statusline => limits::statusline(),
         Cmd::Limits => limits::limits(),
         Cmd::Wake { cmd } => limits::wake(cmd),

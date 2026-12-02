@@ -174,6 +174,12 @@ pub fn doctor() -> Out {
     check("brain-session", brain, format!("tmux -L {sock} session {sess}"));
     check("brain-cgroup", crate::daemon::brain::cgroup().is_some(),
           crate::daemon::brain::cgroup().map(|p| p.display().to_string()).unwrap_or("not found (needed for pause)".into()));
+    let hypr = crate::daemon::desktop::hyprland_procs(std::path::Path::new("/proc"));
+    match hypr.iter().find(|(_, safe)| *safe) {
+        Some((pid, _)) => check("desktop", false, format!("Hyprland {pid} is in SAFE MODE (crashed); `theos desktop recover`")),
+        None if hypr.is_empty() => check("desktop", false, "Hyprland not running".into()),
+        None => check("desktop", true, format!("Hyprland {} running normally", hypr[0].0)),
+    }
     match crate::daemon::brain::contained() {
         Ok(d) => check("pause-covers-claude", true, d),
         Err(e) => check("pause-covers-claude", false, format!("{e:#}")),
