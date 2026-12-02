@@ -47,15 +47,30 @@ pub fn default_roles(n: usize) -> Vec<&'static str> {
 }
 
 /// Plan the layout. `outputs` must be sorted left→right.
+///
+/// An override pins that output's role (from /etc/theos-monitors.json or
+/// the Displays panel), if the role exists for this many monitors; the
+/// roles left over go to the other outputs, left to right. So pinning DESK
+/// on the left of two screens moves MIND·HANDS to the right one, and never
+/// leaves two screens with the same role.
 pub fn plan(outputs: &[String], overrides: &HashMap<String, String>) -> Vec<Slot> {
     let is_mirror = |o: &String| overrides.get(o).is_some_and(|r| r == "mirror");
     let real: Vec<&String> = outputs.iter().filter(|o| !is_mirror(o)).collect();
-    let roles = default_roles(real.len());
+    let mut left: Vec<&str> = default_roles(real.len());
+    let mut pinned: HashMap<&String, String> = HashMap::new();
+    for o in &real {
+        if let Some(r) = overrides.get(*o) {
+            if let Some(i) = left.iter().position(|d| d == r) {
+                left.remove(i);
+                pinned.insert(*o, r.clone());
+            }
+        }
+    }
+    let mut rest = left.into_iter();
     let mut extra_vitals = 0;
     real.into_iter()
-        .zip(roles)
-        .map(|(o, r)| {
-            let role = overrides.get(o).cloned().unwrap_or_else(|| r.to_string());
+        .map(|o| {
+            let role = pinned.get(o).cloned().unwrap_or_else(|| rest.next().unwrap_or("vitals").to_string());
             let workspace = match role.as_str() {
                 "hands" => 2,
                 "desk" => 3,
@@ -81,10 +96,17 @@ pub fn current_roles() -> Option<HashMap<String, String>> {
 }
 
 fn overrides() -> HashMap<String, String> {
-    std::fs::read_to_string(crate::paths::monitors_file())
+    let mut o: HashMap<String, String> = std::fs::read_to_string(crate::paths::monitors_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Roles chosen in the Displays panel win, except over a configured mirror.
+    for (out, role) in super::displays::saved_roles() {
+        if o.get(&out).map(String::as_str) != Some("mirror") {
+            o.insert(out, role);
+        }
+    }
+    o
 }
 
 fn outputs_left_to_right() -> Result<Vec<String>> {
@@ -415,6 +437,22 @@ mod tests {
         assert_eq!(p[0].role, "desk");
         assert_eq!(p[0].workspace, 3);
         assert_eq!(p[2].role, "mind");
+    }
+
+    #[test]
+    fn pinned_roles_never_duplicate() {
+        let p = |o: &[(&str, &str)], n| {
+            let o: HashMap<String, String> = o.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            plan(&names(n), &o).into_iter().map(|s| s.role).collect::<Vec<_>>()
+        };
+        // Two screens, DESK pinned on the left: MIND·HANDS goes right.
+        assert_eq!(p(&[("DP-0", "desk")], 2), vec!["desk", "mindhands"]);
+        // Three screens, MIND pinned on the right.
+        assert_eq!(p(&[("DP-2", "mind")], 3), vec!["hands", "desk", "mind"]);
+        // A role that doesn't exist for this count (e.g. after a monitor left) is ignored.
+        assert_eq!(p(&[("DP-0", "hands")], 2), vec!["mindhands", "desk"]);
+        // Two pins of the same role: only the first counts.
+        assert_eq!(p(&[("DP-0", "desk"), ("DP-1", "desk")], 2), vec!["desk", "mindhands"]);
     }
 
     #[test]

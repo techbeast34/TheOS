@@ -254,6 +254,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
 .displays-hint { color: var(--text-secondary); font-size: 14px; }
 .displays-stage { position: relative; height: min(46vh, 420px); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; touch-action: none; }
 .mon { position: absolute; background: var(--surface-2); border: 2px solid var(--line); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; cursor: grab; user-select: none; overflow: hidden; transition: left .12s, top .12s; }
+.mon > * { flex-shrink: 0; }
 .mon.dragging { cursor: grabbing; transition: none; border-color: var(--s-blue); z-index: 2; box-shadow: 0 6px 24px #0008; }
 .mon:focus-visible { outline: 2px solid var(--s-blue); outline-offset: 2px; }
 .mon .mon-name { font: 700 clamp(14px, 1.6vw, 20px)/1.2 var(--sans); }
@@ -262,6 +263,9 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
 .mon .mon-role { margin-top: auto; align-self: flex-start; font-size: 11px; font-weight: 700; letter-spacing: .08em; padding: 2px 6px; border-radius: 4px; background: var(--surface-1); color: var(--text-secondary); }
 .mon[data-role^="mind"] .mon-role, .mon[data-role="all"] .mon-role { background: var(--s-blue); color: #fff; }
 .mon[data-role="desk"] .mon-role { background: var(--s-aqua); color: #fff; }
+.displays-roles { display: flex; flex-wrap: wrap; gap: 10px 24px; }
+.displays-role { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.mon-role-select { font: 700 13px var(--sans); letter-spacing: .04em; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-1); color: var(--text-primary); cursor: pointer; }
 .displays-note { color: var(--text-secondary); font-size: 13px; min-height: 1em; }
 .displays-note.err { color: var(--serious); }
 .displays-actions { display: flex; justify-content: flex-end; }
