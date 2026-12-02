@@ -209,6 +209,8 @@ struct Session {
 
 impl Session {
     fn apply(&mut self) -> Result<Vec<Slot>> {
+        // Positions saved from the Displays panel win over the nix pins.
+        super::displays::apply_saved();
         let outs = outputs_left_to_right()?;
         let slots = plan(&outs, &overrides());
         let roles: HashMap<_, _> = slots.iter().map(|s| (s.output.clone(), s.role.clone())).collect();
@@ -359,24 +361,34 @@ pub fn run(plan_only: bool) -> Out {
     s.apply()?;
     std::thread::spawn(super::night::listen);
 
-    // Re-layout on hotplug.
-    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
-    let sock = format!("{runtime}/hypr/{sig}/.socket2.sock");
-    loop {
-        let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) else {
-            std::thread::sleep(Duration::from_secs(5));
-            continue;
-        };
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            if line.starts_with("monitoradded>>") || line.starts_with("monitorremoved>>") {
-                std::thread::sleep(Duration::from_millis(1500)); // let the burst settle
-                if let Err(e) = s.apply() {
-                    emit(Event::new("sys.warn").title("session").text(format!("re-layout failed: {e:#}")));
+    // Re-layout on hotplug, and when the Displays panel saves a new layout.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let panel_tx = tx.clone();
+    std::thread::spawn(move || super::displays::listen(panel_tx));
+    std::thread::spawn(move || {
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        let sock = format!("{runtime}/hypr/{sig}/.socket2.sock");
+        loop {
+            let Ok(stream) = std::os::unix::net::UnixStream::connect(&sock) else {
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            };
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                if line.starts_with("monitoradded>>") || line.starts_with("monitorremoved>>") {
+                    std::thread::sleep(Duration::from_millis(1500)); // let the burst settle
+                    let _ = tx.send(());
                 }
             }
         }
+    });
+    while rx.recv().is_ok() {
+        while rx.try_recv().is_ok() {} // coalesce a burst
+        if let Err(e) = s.apply() {
+            emit(Event::new("sys.warn").title("session").text(format!("re-layout failed: {e:#}")));
+        }
     }
+    Ok(Value::Null)
 }
 
 #[cfg(test)]

@@ -152,6 +152,15 @@ fn handle_client(hub: &Hub, text: &str) {
                 hub.emit(crate::Event::new("sys.warn").title("pause failed").text(format!("{e:#}")));
             }
         }
+        Some("displays") => {
+            // The Displays panel. `theos session` does the work (it has
+            // Hyprland's environment) and answers with sys.displays.
+            let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("");
+            if ["query", "apply", "keep", "revert", "identify"].contains(&op) {
+                let layout = v.get("layout").filter(|l| l.is_object()).cloned().unwrap_or(Value::Null);
+                hub.emit(crate::Event::new("human.displays").title("Displays").text(op).data(json!({"op": op, "layout": layout})));
+            }
+        }
         Some("night") => {
             hub.emit(crate::Event::new("human.night").title("Night mode").text("A human pressed the Night button"));
         }

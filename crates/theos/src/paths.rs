@@ -77,3 +77,10 @@ pub fn wakes_dir() -> PathBuf {
     let state = env_or("XDG_STATE_HOME", &format!("{home}/.local/state"));
     env_or("THEOS_WAKES_DIR", &format!("{state}/theos/wakes")).into()
 }
+
+/// Monitor positions saved from the cockpit's Displays panel. Overrides the
+/// boot-time positions from `theos.outputs` (see cli/displays.rs).
+pub fn layout_file() -> PathBuf {
+    let home = env_or("HOME", "/home/claude");
+    env_or("THEOS_LAYOUT_FILE", &format!("{home}/.config/theos/layout.json")).into()
+}

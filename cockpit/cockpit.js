@@ -282,6 +282,139 @@ function answer(id, text) {
 $("ask-form").onsubmit = (e) => { e.preventDefault(); answer($("ask").dataset.id, $("ask-input").value.trim()); };
 $("resume").onclick = () => send({ type: "pause", op: "resume" });
 $("night").onclick = () => send({ type: "night" });
+
+// ── displays panel ──────────────────────────────────────────
+// Drag the monitors to match the desk. `theos session` does the moving
+// (via theosd, as human.displays) and answers with sys.displays events.
+const DSP = { open: false, mons: [], pos: {}, orig: {}, mirrors: [], pending: null, timer: null };
+const ROLE_LABEL = { mindhands: "MIND · HANDS", mind: "MIND", hands: "HANDS", desk: "DESK", vitals: "VITALS", all: "ALL" };
+const OPENS_PANEL = ["mind", "mindhands", "all"].includes(app.dataset.role);
+function displaysOpen() {
+  DSP.open = true; $("displays").hidden = false;
+  $("displays-note").textContent = "Reading the monitors…"; $("displays-note").className = "displays-note";
+  send({ type: "displays", op: "query" });
+}
+function displaysClose() {
+  if (DSP.pending) send({ type: "displays", op: "revert" });
+  DSP.open = false; $("displays").hidden = true;
+}
+function displaysUpdate(d) {
+  if (!d || !Array.isArray(d.monitors)) return;
+  DSP.mons = d.monitors; DSP.mirrors = d.mirrors || [];
+  DSP.orig = {}; DSP.mons.forEach((m) => (DSP.orig[m.name] = { x: m.x, y: m.y }));
+  DSP.pos = JSON.parse(JSON.stringify(DSP.orig));
+  const err = d.note && !/^(Applied|Saved|Reverted|Nobody)/.test(d.note);
+  $("displays-note").textContent = d.note || "";
+  $("displays-note").className = "displays-note" + (err ? " err" : "");
+  $("displays-mirrors").textContent = DSP.mirrors.map((m) => `${m.name} (${m.description || "mirror"}) copies ${m.mirror_of}.`).join(" ");
+  clearInterval(DSP.timer); DSP.pending = null;
+  if (typeof d.pending_s === "number") {
+    DSP.pending = Date.now() + d.pending_s * 1000;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((DSP.pending - Date.now()) / 1000));
+      $("displays-count").textContent = left;
+      if (!left) clearInterval(DSP.timer);
+    };
+    tick(); DSP.timer = setInterval(tick, 250);
+    if (!DSP.open) displaysOpen();
+  }
+  $("displays-confirm").hidden = !DSP.pending; $("displays-main").hidden = !!DSP.pending;
+  displaysRender();
+}
+function displaysChanged() { return DSP.mons.some((m) => DSP.pos[m.name].x !== DSP.orig[m.name].x || DSP.pos[m.name].y !== DSP.orig[m.name].y); }
+function displaysView() {
+  const st = $("displays-stage"), pad = 24;
+  const xs = DSP.mons.flatMap((m) => [DSP.pos[m.name].x, DSP.pos[m.name].x + m.w]);
+  const ys = DSP.mons.flatMap((m) => [DSP.pos[m.name].y, DSP.pos[m.name].y + m.h]);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  // Leave room to drag a screen to any side.
+  const big = Math.max(...DSP.mons.map((m) => Math.max(m.w, m.h)));
+  const W = x1 - x0 + big, H = y1 - y0 + big * 0.6;
+  const k = Math.min((st.clientWidth - 2 * pad) / W, (st.clientHeight - 2 * pad) / H);
+  const ox = (st.clientWidth - (x1 - x0) * k) / 2 - x0 * k, oy = (st.clientHeight - (y1 - y0) * k) / 2 - y0 * k;
+  return { k, ox, oy };
+}
+let DSP_VIEW = null;
+function displaysRender() {
+  const st = $("displays-stage");
+  if (!DSP.open || !DSP.mons.length) { st.replaceChildren(); return; }
+  if (!document.querySelector(".mon.dragging")) DSP_VIEW = displaysView();
+  const { k, ox, oy } = DSP_VIEW;
+  st.replaceChildren(...DSP.mons.map((m) => {
+    const b = el("div", "mon");
+    b.dataset.name = m.name; b.dataset.role = m.role || "";
+    b.tabIndex = 0;
+    b.setAttribute("aria-label", `${m.name} ${m.description}, ${ROLE_LABEL[m.role] || ""}. Arrow keys move it.`);
+    Object.assign(b.style, { left: `${ox + DSP.pos[m.name].x * k}px`, top: `${oy + DSP.pos[m.name].y * k}px`, width: `${m.w * k}px`, height: `${m.h * k}px` });
+    b.append(el("div", "mon-name", m.name), el("div", "mon-desc", m.description || ""), el("div", "mon-res", `${m.w}×${m.h}`));
+    if (m.role) b.append(el("div", "mon-role", ROLE_LABEL[m.role] || m.role.toUpperCase()));
+    b.onpointerdown = (e) => displaysDrag(e, m, b);
+    b.onkeydown = (e) => displaysKey(e, m);
+    return b;
+  }));
+  $("displays-apply").disabled = !displaysChanged();
+}
+function overlaps(a, b) { return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h; }
+// Put `m` flush against the nearest side of another screen, aligning
+// edges or centres when they're close, never overlapping.
+function displaysSnap(m) {
+  const cur = DSP.pos[m.name], others = DSP.mons.filter((o) => o.name !== m.name);
+  if (!others.length) { DSP.pos[m.name] = { x: 0, y: 0 }; return; }
+  const thr = DSP_VIEW ? 14 / DSP_VIEW.k : 100; // ~14 screen px
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const align = (v, lo, len, olo, olen) => {
+    for (const t of [olo, olo + olen - len, olo + (olen - len) / 2]) if (Math.abs(v - t) < thr) return Math.round(t);
+    return Math.round(clamp(v, olo - len + 1, olo + olen - 1));
+  };
+  let best = null;
+  for (const o of others) {
+    const p = DSP.pos[o.name];
+    const cands = [
+      { x: p.x + o.w, y: align(cur.y, 0, m.h, p.y, o.h) }, { x: p.x - m.w, y: align(cur.y, 0, m.h, p.y, o.h) },
+      { x: align(cur.x, 0, m.w, p.x, o.w), y: p.y - m.h }, { x: align(cur.x, 0, m.w, p.x, o.w), y: p.y + o.h },
+    ];
+    for (const c of cands) {
+      const r = { ...c, w: m.w, h: m.h };
+      if (others.some((q) => overlaps(r, { ...DSP.pos[q.name], w: q.w, h: q.h }))) continue;
+      const dist = Math.hypot(c.x - cur.x, c.y - cur.y);
+      if (!best || dist < best.dist) best = { ...c, dist };
+    }
+  }
+  if (best) DSP.pos[m.name] = { x: best.x, y: best.y };
+}
+function displaysDrag(e, m, b) {
+  if (DSP.pending) return;
+  e.preventDefault(); b.setPointerCapture(e.pointerId); b.classList.add("dragging");
+  const { k } = DSP_VIEW, sx = e.clientX, sy = e.clientY, start = { ...DSP.pos[m.name] };
+  b.onpointermove = (ev) => {
+    DSP.pos[m.name] = { x: Math.round(start.x + (ev.clientX - sx) / k), y: Math.round(start.y + (ev.clientY - sy) / k) };
+    b.style.left = `${DSP_VIEW.ox + DSP.pos[m.name].x * k}px`; b.style.top = `${DSP_VIEW.oy + DSP.pos[m.name].y * k}px`;
+  };
+  b.onpointerup = () => {
+    b.onpointermove = b.onpointerup = null; b.classList.remove("dragging");
+    displaysSnap(m); displaysRender();
+  };
+}
+function displaysKey(e, m) {
+  const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!step || DSP.pending) return;
+  e.preventDefault();
+  const p = DSP.pos[m.name];
+  DSP.pos[m.name] = { x: p.x + step[0] * m.w, y: p.y + step[1] * m.h };
+  displaysSnap(m); displaysRender();
+  document.querySelector(`.mon[data-name="${m.name}"]`)?.focus();
+}
+$("displays-btn").onclick = displaysOpen;
+$("displays-close").onclick = displaysClose;
+$("displays-identify").onclick = () => send({ type: "displays", op: "identify" });
+$("displays-apply").onclick = () => {
+  $("displays-note").textContent = "Applying…"; $("displays-note").className = "displays-note";
+  send({ type: "displays", op: "apply", layout: DSP.pos });
+};
+$("displays-keep").onclick = () => send({ type: "displays", op: "keep" });
+$("displays-revert").onclick = () => send({ type: "displays", op: "revert" });
+$("displays").addEventListener("keydown", (e) => { if (e.key === "Escape") displaysClose(); });
+window.addEventListener("resize", () => DSP.open && displaysRender());
 function setPaused(p) { S.paused = !!p; $("paused").hidden = !S.paused; setStatus(); }
 
 // ── event dispatch ──────────────────────────────────────────
@@ -293,6 +426,8 @@ function handle(ev, live) {
   }
   firehose(ev);
   const k = ev.kind;
+  if (k === "sys.displays" && live) displaysUpdate(ev.data);
+  if (k === "human.displays" && live && ev.data && ev.data.op === "open" && OPENS_PANEL) displaysOpen();
   if (k === "say") { say(ev, live); }
   else if (k === "brain.text" || k === "brain.thinking" || k === "brain.prompt" || k === "human.message") { thought(ev); }
   if (k === "brain.prompt" || k === "human.message") { S.working = true; doing("Reading the request…", true); }

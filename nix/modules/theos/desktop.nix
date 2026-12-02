@@ -61,6 +61,8 @@ let
     bind = $mod, Escape, exec, theos toggle
     # Humans: night mode (keyboard lights + monitors off; any input wakes the monitors).
     bind = $mod, N, exec, theos night
+    # Humans: arrange the monitors to match the desk (cockpit Displays panel).
+    bind = $mod, P, exec, theos displays open
     # Humans: type a message into Claude's session.
     bind = $mod, M, exec, sh -c 'm=$(fuzzel --dmenu --prompt "Message Claude › " --lines 0 --width 70) && theos tell "$m"'
     bind = $mod, Return, exec, foot

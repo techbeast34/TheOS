@@ -245,3 +245,26 @@ kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px;
 .ask-form { display: flex; gap: 10px; }
 .ask-form input { flex: 1; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
 .ask-more { color: var(--text-dim); font-size: 12px; }
+
+/* ── displays panel ──────────────────────────────────────── */
+.displays { z-index: 25; }
+.displays-card { border-color: var(--s-blue); box-shadow: 0 0 60px #338ced22; width: min(980px, 100%); }
+.displays-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; }
+.displays-head h2 { margin: 0; font-size: 20px; }
+.displays-hint { color: var(--text-secondary); font-size: 14px; }
+.displays-stage { position: relative; height: min(46vh, 420px); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; touch-action: none; }
+.mon { position: absolute; background: var(--surface-2); border: 2px solid var(--line); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; cursor: grab; user-select: none; overflow: hidden; transition: left .12s, top .12s; }
+.mon.dragging { cursor: grabbing; transition: none; border-color: var(--s-blue); z-index: 2; box-shadow: 0 6px 24px #0008; }
+.mon:focus-visible { outline: 2px solid var(--s-blue); outline-offset: 2px; }
+.mon .mon-name { font: 700 clamp(14px, 1.6vw, 20px)/1.2 var(--sans); }
+.mon .mon-desc { color: var(--text-secondary); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mon .mon-res { color: var(--text-dim); font: 12px var(--mono); }
+.mon .mon-role { margin-top: auto; align-self: flex-start; font-size: 11px; font-weight: 700; letter-spacing: .08em; padding: 2px 6px; border-radius: 4px; background: var(--surface-1); color: var(--text-secondary); }
+.mon[data-role^="mind"] .mon-role, .mon[data-role="all"] .mon-role { background: var(--s-blue); color: #fff; }
+.mon[data-role="desk"] .mon-role { background: var(--s-aqua); color: #fff; }
+.displays-note { color: var(--text-secondary); font-size: 13px; min-height: 1em; }
+.displays-note.err { color: var(--serious); }
+.displays-actions { display: flex; justify-content: flex-end; }
+.displays-main, .displays-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.displays-confirm span { color: var(--warning); font-weight: 600; margin-right: 6px; }
+.btn:disabled { opacity: .45; cursor: default; }
