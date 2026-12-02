@@ -8,6 +8,7 @@
 
 pub mod bus;
 pub mod desktop;
+pub mod displays;
 pub mod health;
 pub mod hook;
 pub mod limits;
@@ -127,6 +128,11 @@ pub enum Cmd {
         #[arg(long, default_value_t = 3)]
         grace: u64,
     },
+    /// Monitor layout (the cockpit's Displays panel). No subcommand: list.
+    Displays {
+        #[command(subcommand)]
+        cmd: Option<DisplaysCmd>,
+    },
     /// Monitors and screenshots.
     Screen {
         #[command(subcommand)]
@@ -211,6 +217,10 @@ pub fn main() {
         Cmd::Resume => bus::pause("resume"),
         Cmd::Toggle => bus::pause("toggle"),
         Cmd::Night { grace } => night::run(grace),
+        Cmd::Displays { cmd } => match cmd {
+            None | Some(DisplaysCmd::List) => displays::list(),
+            Some(DisplaysCmd::Open) => displays::open(),
+        },
         Cmd::Screen { cmd } => desktop::screen(cmd),
         Cmd::Input { cmd } => desktop::input(cmd),
         Cmd::Win { cmd } => desktop::win(cmd),
@@ -241,6 +251,14 @@ pub fn print(v: &Value, pretty: bool) {
 }
 
 /// Run a command, capture stdout; error includes stderr.
+#[derive(Subcommand)]
+pub enum DisplaysCmd {
+    /// Monitors, positions, roles and the saved layout.
+    List,
+    /// Open the Displays panel in the cockpit (bound to Super+P).
+    Open,
+}
+
 pub fn run_cmd(prog: &str, args: &[&str]) -> anyhow::Result<String> {
     let out = std::process::Command::new(prog)
         .args(args)

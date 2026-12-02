@@ -11,6 +11,7 @@ It draws on a wlr-layer-shell OVERLAY surface with an empty input region, so
 it never steals a click or a keystroke.
 
     theos-ghost --output DP-1
+    theos-ghost --output DP-1 --identify "DP-1\nLG ULTRAGEAR"   (Displays panel: name card, then exit)
 """
 import argparse
 import json
@@ -166,9 +167,39 @@ def bus_thread(on_event):
         time.sleep(2)
 
 
+def draw_identify(cr, w, h, text):
+    """A big name card in the middle of the monitor (Displays panel → Identify)."""
+    name, _, desc = text.partition("\n")
+    cr.set_source_rgba(0, 0, 0, 0.35)
+    cr.paint()
+    cw, ch = min(w * 0.6, 900), min(h * 0.4, 360)
+    x0, y0 = (w - cw) / 2, (h - ch) / 2
+    cr.set_source_rgba(0x16 / 255, 0x18 / 255, 0x1B / 255, 0.95)
+    cr.rectangle(x0, y0, cw, ch)
+    cr.fill()
+    cr.set_source_rgba(*BLUE, 1)
+    cr.set_line_width(6)
+    cr.rectangle(x0, y0, cw, ch)
+    cr.stroke()
+    cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    for txt, size, dy, alpha in ((name, ch * 0.38, -ch * 0.04, 1.0), (desc[:48], ch * 0.11, ch * 0.28, 0.7)):
+        if not txt:
+            continue
+        cr.set_font_size(size)
+        ext = cr.text_extents(txt)
+        if ext.width > cw * 0.9:
+            cr.set_font_size(size * cw * 0.9 / ext.width)
+            ext = cr.text_extents(txt)
+        cr.set_source_rgba(0xEC / 255, 0xEC / 255, 0xEC / 255, alpha)
+        cr.move_to(w / 2 - ext.width / 2 - ext.x_bearing, h / 2 + dy - ext.height / 2 - ext.y_bearing)
+        cr.show_text(txt)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--output", required=True, help="monitor connector name, e.g. DP-1")
+    ap.add_argument("--identify", help="show this name card instead of the ghost, then exit")
+    ap.add_argument("--seconds", type=float, default=4.0, help="how long --identify shows")
     args = ap.parse_args()
     scene = Scene(monitor_origin(args.output))
 
@@ -193,11 +224,17 @@ def main():
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         area = Gtk.DrawingArea()
-        area.set_draw_func(lambda _a, cr, w, h: scene.draw(cr, w, h, time.monotonic()))
         win.set_child(area)
 
         # Click-through: an empty input region.
         win.connect("realize", lambda w: w.get_surface().set_input_region(cairo.Region()))
+
+        if args.identify:
+            area.set_draw_func(lambda _a, cr, w, h: draw_identify(cr, w, h, args.identify))
+            GLib.timeout_add(int(args.seconds * 1000), lambda: app.quit() or False)
+            win.present()
+            return
+        area.set_draw_func(lambda _a, cr, w, h: scene.draw(cr, w, h, time.monotonic()))
 
         ticking = {"on": False}
 
@@ -220,7 +257,8 @@ def main():
         threading.Thread(target=bus_thread, args=(on_event,), daemon=True).start()
         win.present()
 
-    app = Gtk.Application(application_id=f"os.theos.ghost.{args.output.replace('-', '_')}")
+    kind = "identify" if args.identify else "ghost"
+    app = Gtk.Application(application_id=f"os.theos.{kind}.{args.output.replace('-', '_')}")
     app.connect("activate", activate)
     app.run([])
 

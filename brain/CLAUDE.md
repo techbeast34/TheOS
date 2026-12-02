@@ -65,6 +65,7 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | Health check | `theos doctor` |
 | Cockpit stuck or stale (e.g. after updating TheOS) | `theos session --restart` (never `pkill -f`: it matches your own shell) |
 | Desktop crashed / safe mode | `theos desktop status`, `theos desktop recover` (restarts the desktop; refuses from inside it) |
+| Monitor layout | `theos displays` (positions, roles, saved layout). Humans arrange monitors in the cockpit Displays panel (Super+P); saved to ~/.config/theos/layout.json, which overrides `theos.outputs` |
 | My usage budget | `theos limits` (5-hour and weekly %, reset times). A `[TheOS] Usage warning` is typed into my session at 80% and 95%: act on it |
 | Wake myself later | `theos wake limit "…"` (after the 5-hour reset), `theos wake at 03:07 "…"`, `theos wake list` (outlive this session and reboots) |
 

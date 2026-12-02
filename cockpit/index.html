@@ -16,6 +16,7 @@
     <div class="meter usage" id="usage" hidden>Usage <span id="u5">–</span> 5h · <span id="u7">–</span> week</div>
     <div class="spacer"></div>
     <div class="clock" id="clock"></div>
+    <button id="displays-btn" class="btn small" type="button" title="Arrange the monitors to match your desk (Super+P)">🖥 Displays</button>
     <button id="night" class="btn small" type="button" title="Keyboard lights and monitors off. Move the mouse or press a key to wake the monitors. (Super+N)">🌙 Night</button>
   </header>
 
@@ -27,6 +28,31 @@
       <div class="paused-title">PAUSED</div>
       <div class="paused-sub">Claude is frozen mid-thought. Nothing it started is running.</div>
       <button id="resume" class="btn">Resume <kbd>Super</kbd>+<kbd>Esc</kbd></button>
+    </div>
+  </div>
+
+  <!-- Displays: arrange the monitors to match the desk -->
+  <div id="displays" class="ask displays" hidden role="dialog" aria-modal="true" aria-labelledby="displays-title">
+    <div class="ask-card displays-card">
+      <div class="displays-head">
+        <h2 id="displays-title">Displays</h2>
+        <span class="displays-hint">Drag the screens to match where they sit on your desk.</span>
+      </div>
+      <div id="displays-stage" class="displays-stage" aria-label="Monitor layout"></div>
+      <div id="displays-mirrors" class="displays-note"></div>
+      <div id="displays-note" class="displays-note" role="status" aria-live="polite"></div>
+      <div class="displays-actions">
+        <div id="displays-confirm" class="displays-confirm" hidden>
+          <span>Keep this layout? Reverting in <b id="displays-count">15</b> s</span>
+          <button id="displays-keep" class="btn primary" type="button">Keep</button>
+          <button id="displays-revert" class="btn" type="button">Revert</button>
+        </div>
+        <div id="displays-main" class="displays-main">
+          <button id="displays-identify" class="btn" type="button" title="Show each monitor's name on it">Identify</button>
+          <button id="displays-apply" class="btn primary" type="button" disabled>Apply</button>
+          <button id="displays-close" class="btn" type="button">Close</button>
+        </div>
+      </div>
     </div>
   </div>
 
