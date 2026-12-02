@@ -37,7 +37,14 @@
 
   # Override monitor roles here once the outputs are known, e.g.
   # theos.monitors = { "DP-1" = "desk"; "DP-2" = "hands"; "HDMI-A-1" = "mind"; };
-  # Defaults already fit: DP-4 (LG 1440p) = MIND+HANDS, DP-5 (Lenovo) = DESK.
+  # The LG (DP-4, 2560x1440) sits physically left of the Lenovo (DP-5, 1080p).
+  # Pinned: Hyprland's auto-placement swapped them after the 2026-12-02 reboot,
+  # which put the cockpit on the Lenovo. Left-to-right roles then give
+  # DP-4 = MIND+HANDS, DP-5 = DESK.
+  theos.outputs = {
+    "DP-4" = { position = "0x0"; };
+    "DP-5" = { position = "2560x0"; };
+  };
   # The Elgato HD60 X capture card shows up as a monitor; the owner wants it
   # to carry a 1080p copy of the cockpit screen.
   theos.mirrors."HDMI-A-2" = { source = "DP-4"; mode = "1920x1080@60"; };
