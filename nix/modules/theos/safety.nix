@@ -1,6 +1,6 @@
 # The safety net: rollbackable system (NixOS generations, kept in the boot
 # menu) and snapshotted user data (btrfs + snapper on /home).
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   cfg = config.theos;
@@ -28,11 +28,20 @@ in
       };
     };
 
-    # Keep the store from filling the disk, but keep enough generations to roll back.
+    # Keep the store from filling the disk, but always keep the newest 5
+    # system generations as rollback targets, however old. (Plain
+    # `--delete-older-than 30d` would delete every generation older than 30
+    # days except the current one: after a quiet month, nothing to roll back
+    # to.) The prune step deletes only generations that are both older than
+    # 30 days and outside the newest 5; GC then frees only unreferenced paths.
     nix.gc = {
       automatic = true;
       dates = "weekly";
-      options = "--delete-older-than 30d";
+      options = "";
+    };
+    systemd.services.nix-gc = {
+      path = [ config.nix.package pkgs.coreutils pkgs.gnused ];
+      preStart = "KEEP=5 DAYS=30 ${pkgs.bash}/bin/bash ${../../../brain/prune-generations.sh}";
     };
     nix.settings.auto-optimise-store = true;
   };
