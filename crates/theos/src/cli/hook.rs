@@ -100,11 +100,39 @@ fn decision(allow: bool, reason: &str) -> Value {
     }})
 }
 
+/// The claude-code wrapper prepends its own alsa-lib to LD_LIBRARY_PATH (for
+/// voice input). Claude's Bash commands inherit it, and programs started
+/// directly from them (chromium, anything built against a different glibc)
+/// then fail with GLIBC_x errors. Claude Code sources $CLAUDE_ENV_FILE before
+/// each Bash command, and a SessionStart hook is the sanctioned way to fill
+/// it: give Bash the variable without the wrapper's entries.
+fn clean_shell_env() {
+    let (Some(file), Some(cur)) = (std::env::var_os("CLAUDE_ENV_FILE"), std::env::var("LD_LIBRARY_PATH").ok()) else { return };
+    let Some(line) = shell_env_line(&cur) else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The line to source, or None if there's nothing of the wrapper's to remove.
+fn shell_env_line(ld: &str) -> Option<String> {
+    let all: Vec<&str> = ld.split(':').filter(|e| !e.is_empty()).collect();
+    let kept: Vec<&str> = all.iter().copied().filter(|e| !e.contains("-alsa-lib-")).collect();
+    if kept.len() == all.len() {
+        return None;
+    }
+    Some(if kept.is_empty() { "unset LD_LIBRARY_PATH".into() } else { format!("export LD_LIBRARY_PATH='{}'", kept.join(":")) })
+}
+
 pub fn run() -> Out {
     let mut raw = String::new();
     std::io::stdin().read_to_string(&mut raw)?;
     let p: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     let ev = to_event(&p);
+    if ev.kind == "brain.session.start" {
+        clean_shell_env();
+    }
     let is_pre = ev.kind == "brain.tool.pre";
     let tool = p["tool_name"].as_str().unwrap_or("").to_string();
     let input = p.get("tool_input").cloned().unwrap_or(Value::Null);
@@ -136,6 +164,15 @@ pub fn run() -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_the_wrappers_alsa_lib() {
+        assert_eq!(shell_env_line("/nix/store/x-alsa-lib-1.2/lib").as_deref(), Some("unset LD_LIBRARY_PATH"));
+        assert_eq!(shell_env_line("/nix/store/x-alsa-lib-1.2/lib:/run/opengl-driver/lib").as_deref(),
+                   Some("export LD_LIBRARY_PATH='/run/opengl-driver/lib'"));
+        assert_eq!(shell_env_line("/run/opengl-driver/lib"), None);
+        assert_eq!(shell_env_line(""), None);
+    }
 
     #[test]
     fn maps_hook_payloads() {
