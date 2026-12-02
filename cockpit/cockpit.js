@@ -281,6 +281,7 @@ function answer(id, text) {
 }
 $("ask-form").onsubmit = (e) => { e.preventDefault(); answer($("ask").dataset.id, $("ask-input").value.trim()); };
 $("resume").onclick = () => send({ type: "pause", op: "resume" });
+$("night").onclick = () => send({ type: "night" });
 function setPaused(p) { S.paused = !!p; $("paused").hidden = !S.paused; setStatus(); }
 
 // ── event dispatch ──────────────────────────────────────────

@@ -45,6 +45,9 @@ let
       disable_splash_rendering = true
       background_color = rgb(0e0f11)
       focus_on_activate = false
+      # Night mode (`theos night`) blanks the monitors; any input wakes them.
+      mouse_move_enables_dpms = true
+      key_press_enables_dpms = true
     }
     input {
       kb_layout = us
@@ -54,6 +57,8 @@ let
     $mod = SUPER
     # Humans: pause/resume the brain. This is the most important key on the machine.
     bind = $mod, Escape, exec, theos toggle
+    # Humans: night mode (keyboard lights + monitors off; any input wakes the monitors).
+    bind = $mod, N, exec, theos night
     # Humans: type a message into Claude's session.
     bind = $mod, M, exec, sh -c 'm=$(fuzzel --dmenu --prompt "Message Claude › " --lines 0 --width 70) && theos tell "$m"'
     bind = $mod, Return, exec, foot
@@ -129,7 +134,11 @@ in
       grim slurp wl-clipboard
       firefox pavucontrol networkmanagerapplet
       xdg-utils
+      openrgb   # night mode: keyboard RGB off
+      gh usbutils  # Claude's own tools; system-wide so GC can't pull them mid-task
     ];
+    # OpenRGB's udev rules: lets the seat user (Claude) drive RGB devices without root.
+    services.udev.packages = [ pkgs.openrgb ];
     # Without this, NixOS's own default (services.gnome.at-spi2-core.nix)
     # actively sets GTK_A11Y=none + NO_AT_BRIDGE=1 system-wide, which is what
     # `theos ui` needs disabled: it silently stops every app's own

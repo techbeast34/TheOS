@@ -133,6 +133,9 @@ fn handle_client(hub: &Hub, text: &str) {
                 hub.emit(crate::Event::new("sys.warn").title("pause failed").text(format!("{e:#}")));
             }
         }
+        Some("night") => {
+            hub.emit(crate::Event::new("human.night").title("Night mode").text("A human pressed the Night button"));
+        }
         _ => {}
     }
 }

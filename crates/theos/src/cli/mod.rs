@@ -12,6 +12,7 @@ pub mod hook;
 pub mod mem;
 pub mod nixos;
 pub mod session;
+pub mod night;
 pub mod system;
 pub mod ui;
 
@@ -110,6 +111,12 @@ pub enum Cmd {
     Resume,
     /// Pause if running, resume if paused (bound to Super+Escape).
     Toggle,
+    /// Night mode: keyboard lights off, then monitors off (any input wakes them).
+    Night {
+        /// Seconds to wait before blanking, so the triggering click doesn't wake them.
+        #[arg(long, default_value_t = 3)]
+        grace: u64,
+    },
     /// Monitors and screenshots.
     Screen {
         #[command(subcommand)]
@@ -175,6 +182,7 @@ pub fn main() {
         Cmd::Pause => bus::pause("pause"),
         Cmd::Resume => bus::pause("resume"),
         Cmd::Toggle => bus::pause("toggle"),
+        Cmd::Night { grace } => night::run(grace),
         Cmd::Screen { cmd } => desktop::screen(cmd),
         Cmd::Input { cmd } => desktop::input(cmd),
         Cmd::Win { cmd } => desktop::win(cmd),

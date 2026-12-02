@@ -256,6 +256,7 @@ pub fn run(plan_only: bool) -> Out {
     }
     let mut s = Session { main: if armed { RESUME_TERMINAL } else { BRAIN_TERMINAL }, terminal: None, cockpits: vec![], ghosts: vec![] };
     s.apply()?;
+    std::thread::spawn(super::night::listen);
 
     // Re-layout on hotplug.
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
