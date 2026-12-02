@@ -86,6 +86,14 @@ pub enum Cmd {
     ResumeArm {
         /// This conversation's own session id (from its transcript path).
         session_id: String,
+        /// Resume without asking (a live hand-off, not a reboot).
+        #[arg(long)]
+        auto: bool,
+        /// Hand off now: when this pid (the Claude running the session
+        /// elsewhere) exits, start the resume service and attach a cockpit
+        /// terminal. Implies --auto.
+        #[arg(long)]
+        after_pid: Option<i32>,
     },
     /// Stream events as JSON lines.
     Watch {
@@ -186,7 +194,7 @@ pub fn main() {
         Cmd::Ask { question, choices, timeout } => bus::ask(&question.join(" "), choices, timeout),
         Cmd::Answer { ask_id, answer } => bus::answer(ask_id, &answer.join(" ")),
         Cmd::Tell { text } => bus::tell(&text.join(" ")),
-        Cmd::ResumeArm { session_id } => bus::resume_arm(&session_id),
+        Cmd::ResumeArm { session_id, auto, after_pid } => bus::resume_arm_with(&session_id, auto || after_pid.is_some(), after_pid),
         Cmd::Watch { kinds, telemetry } => bus::watch(kinds, telemetry),
         Cmd::Log { n, kinds, grep } => bus::log(n, kinds, grep),
         Cmd::Pause => bus::pause("pause"),

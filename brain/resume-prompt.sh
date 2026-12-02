@@ -10,6 +10,11 @@ rm -f "$F"
 [ -n "$ID" ] || exit 0
 
 printf '\033]2;TheOS\007'
+# `theos resume-arm --auto`: a live hand-off (Claude moving its own session
+# into the cockpit), not a reboot. Nobody needs to be asked.
+case "$ID" in
+  auto:*) exec claude --dangerously-skip-permissions --resume "${ID#auto:}" ;;
+esac
 if zenity --question --title="TheOS" --width=420 \
      --text="A Claude session was in progress before this reboot.\n\nResume it where it left off, or start a fresh conversation?" \
      --ok-label="Resume" --cancel-label="Start fresh"; then

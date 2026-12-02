@@ -42,6 +42,13 @@ pub fn tell(text: &str) -> Out {
 /// `brain/resume-prompt.sh`: it consumes (deletes) this file the moment it
 /// runs, so it never fires on a later, unrelated boot.
 pub fn resume_arm(session_id: &str) -> Out {
+    resume_arm_with(session_id, false, None)
+}
+
+/// `auto`: resume without the dialog. `after_pid`: hand off now: once that
+/// process (the Claude currently running this session elsewhere) exits,
+/// start the resume service and open a cockpit terminal attached to it.
+pub fn resume_arm_with(session_id: &str, auto: bool, after_pid: Option<i32>) -> Out {
     let id = session_id.trim();
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         bail!("not a plausible session id: {session_id:?}");
@@ -50,7 +57,19 @@ pub fn resume_arm(session_id: &str) -> Out {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, id)?;
+    std::fs::write(&path, if auto { format!("auto:{id}") } else { id.to_string() })?;
+    if let Some(pid) = after_pid {
+        let theos = std::env::current_exe()?.display().to_string();
+        let script = format!(
+            "while kill -0 {pid} 2>/dev/null; do sleep 1; done; \
+             systemctl --user start theos-resume-prompt.service; \
+             {theos} win launch -w 1 foot --app-id=theos-resume -- sh -c \
+               'until tmux -L resume has-session -t resume 2>/dev/null; do sleep 1; done; exec tmux -L resume attach -t resume'"
+        );
+        super::run_cmd("systemd-run", &["--user", "--collect", "--unit=theos-handoff", "--description=TheOS: move a Claude session into the cockpit", "sh", "-c", &script])?;
+        emit(Event::new("act.resume_arm").title("hand-off").text(format!("session {id} moves into the cockpit when pid {pid} exits")));
+        return Ok(json!({"ok": true, "session_id": id, "handoff_after_pid": pid}));
+    }
     emit(Event::new("act.resume_arm").title("armed for next boot").text(format!("will offer to resume {id} on the next boot, once")));
     Ok(json!({"ok": true, "path": path, "session_id": id}))
 }
