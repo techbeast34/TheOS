@@ -159,6 +159,10 @@ pub enum Cmd {
         /// Print the role plan and exit.
         #[arg(long)]
         plan: bool,
+        /// Replace the running session (cockpit pages, ghost overlay) with a
+        /// fresh one, e.g. after updating TheOS. Leaves Claude's terminal alone.
+        #[arg(long)]
+        restart: bool,
     },
     /// Check every TheOS component.
     Doctor,
@@ -213,7 +217,7 @@ pub fn main() {
         Cmd::Gen { cmd } => nixos::gen(cmd),
         Cmd::Snap { cmd } => nixos::snap(cmd),
         Cmd::Hook => hook::run(),
-        Cmd::Session { plan } => session::run(plan),
+        Cmd::Session { plan, restart } => if restart { session::restart() } else { session::run(plan) },
         Cmd::Doctor => system::doctor(),
         Cmd::Desktop { cmd } => health::run(cmd),
         Cmd::Statusline => limits::statusline(),

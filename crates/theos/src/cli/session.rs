@@ -249,6 +249,55 @@ impl Session {
     }
 }
 
+/// Running `theos session` processes (exact argv, never a shell that merely
+/// mentions it, which is how `pkill -f` once killed Claude's own shell).
+fn session_pids(proc_root: &std::path::Path, me: u32) -> Vec<u32> {
+    let mut v: Vec<u32> = std::fs::read_dir(proc_root).into_iter().flatten().flatten().filter_map(|e| {
+        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+        let raw = std::fs::read(e.path().join("cmdline")).ok()?;
+        let argv: Vec<&[u8]> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+        let is_theos = argv.first().is_some_and(|a0| a0.rsplit(|b| *b == b'/').next() == Some(b"theos".as_slice()));
+        (pid != me && is_theos && argv.len() == 2 && argv[1] == b"session").then_some(pid)
+    }).collect();
+    v.sort();
+    v
+}
+
+/// Direct children of `parent`, with their command names.
+fn children(proc_root: &std::path::Path, parent: u32) -> Vec<(u32, String)> {
+    std::fs::read_dir(proc_root).into_iter().flatten().flatten().filter_map(|e| {
+        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+        // pid (comm) state ppid …; comm may contain spaces, so split after the last ')'.
+        let (head, rest) = stat.rsplit_once(')')?;
+        let comm = head.split_once('(')?.1.to_string();
+        let ppid: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
+        (ppid == parent).then_some((pid, comm))
+    }).collect()
+}
+
+pub fn restart() -> Out {
+    let root = std::path::Path::new("/proc");
+    let old = session_pids(root, std::process::id());
+    let mut stopped = vec![];
+    for s in &old {
+        // Cockpit pages and the ghost overlay; not the foot terminal Claude
+        // may be attached through (the new session won't spawn a second one
+        // while a Claude window exists).
+        for (pid, comm) in children(root, *s) {
+            if comm != "foot" {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                stopped.push(json!({"pid": pid, "comm": comm}));
+            }
+        }
+        unsafe { libc::kill(*s as i32, libc::SIGTERM) };
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    dispatch(&["exec", "theos session"])?;
+    emit(Event::new("act.session").title("cockpit restarted").text(format!("replaced session {old:?}; stopped {} cockpit process(es)", stopped.len())));
+    Ok(json!({"ok": true, "old_sessions": old, "stopped": stopped}))
+}
+
 pub fn run(plan_only: bool) -> Out {
     if plan_only {
         let outs = outputs_left_to_right()?;
@@ -334,6 +383,27 @@ mod tests {
         // The script must be valid sh.
         let ok = std::process::Command::new("sh").args(["-n", "-c", &s]).status().unwrap().success();
         assert!(ok, "{s}");
+    }
+
+    #[test]
+    fn finds_only_exact_session_processes() {
+        let d = tempfile::tempdir().unwrap();
+        for (pid, argv, stat) in [
+            ("100", "theos\0session\0", "100 (theos) S 1 0"),
+            ("101", "/run/current-system/sw/bin/bash\0-c\0kill theos session\0", "101 (bash) S 1 0"),
+            ("102", "theos\0session\0--plan\0", "102 (theos) S 1 0"),
+            ("103", "chromium\0--app=x\0", "103 (chromium) S 100 0"),
+            ("104", "foot\0", "104 (foot) S 100 0"),
+            ("105", "/nix/store/x/bin/theos\0session\0", "105 (theos) S 1 0"),
+        ] {
+            std::fs::create_dir(d.path().join(pid)).unwrap();
+            std::fs::write(d.path().join(pid).join("cmdline"), argv).unwrap();
+            std::fs::write(d.path().join(pid).join("stat"), stat).unwrap();
+        }
+        assert_eq!(session_pids(d.path(), 105), vec![100]);
+        let mut c = children(d.path(), 100);
+        c.sort();
+        assert_eq!(c, vec![(103, "chromium".to_string()), (104, "foot".to_string())]);
     }
 
     #[test]
