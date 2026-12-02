@@ -326,3 +326,11 @@ reinventing it. Also found live: this is an `environment.sessionVariables`
 change, which only reaches already-running processes (Hyprland included)
 on their next login/restart — applying the system config isn't enough on
 its own to un-poison a session that's already running.
+
+**Global coordinates (2026-12-02).** `theos ui tree` now finds the app's Hyprland window
+(by the D-Bus connection's pid) and adds `global` (desktop coordinates + a `center` to
+click) to each node — but only when `coords.reliable` is true. Verified live: GTK3
+(nm-connection-editor) reports real geometry; GTK4 (pavucontrol) reports bogus
+extents in every coordinate mode (all tabs at 0,0 24x7, panels 1.6e9 wide), and
+Chromium without --force-renderer-accessibility exposes almost nothing. Those come
+back `reliable: false`, meaning: use `invoke`, or a screenshot for positions.
