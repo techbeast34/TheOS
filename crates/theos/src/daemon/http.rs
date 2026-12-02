@@ -1,6 +1,9 @@
 //! The cockpit: static web UI + a WebSocket carrying events and telemetry.
 //! Loopback only. Cross-origin WebSockets are refused, because the cockpit can
-//! answer `theos ask` questions and pause the brain.
+//! answer `theos ask` questions and pause the brain. Every request must also
+//! be addressed to 127.0.0.1/localhost (Host header): otherwise a web page
+//! could DNS-rebind its own name to 127.0.0.1 and, being "same-origin" with
+//! itself, read /api/state and /api/history (my whole activity log).
 
 use super::Hub;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -23,7 +26,23 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/history", get(|State(h): State<Arc<Hub>>| async move { Json(json!(h.history(500, &[]))) }))
         .route("/api/answer", post(answer))
         .route("/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
+        .layer(axum::middleware::from_fn(host_guard))
         .with_state(hub)
+}
+
+async fn host_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !local_host(req.headers()) {
+        return (StatusCode::MISDIRECTED_REQUEST, "wrong host").into_response();
+    }
+    next.run(req).await
+}
+
+/// The Host header names this server by its loopback address. HTTP/1.1
+/// requires a Host header; a missing one is refused too.
+fn local_host(headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else { return false };
+    let port = crate::paths::http_addr().rsplit(':').next().unwrap_or("7700").to_string();
+    [format!("127.0.0.1:{port}"), format!("localhost:{port}")].iter().any(|ok| host.eq_ignore_ascii_case(ok))
 }
 
 pub async fn serve(hub: Arc<Hub>) -> anyhow::Result<()> {
@@ -155,6 +174,17 @@ mod tests {
         assert!(!same_origin(&h));
         h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:7700.evil.example"));
         assert!(!same_origin(&h));
+    }
+
+    #[test]
+    fn host_check() {
+        let mut h = HeaderMap::new();
+        assert!(!local_host(&h));
+        for (v, ok) in [("127.0.0.1:7700", true), ("localhost:7700", true), ("evil.example:7700", false),
+                        ("127.0.0.1:7700.evil.example", false), ("127.0.0.1", false)] {
+            h.insert(header::HOST, HeaderValue::from_static(v));
+            assert_eq!(local_host(&h), ok, "{v}");
+        }
     }
 
     #[test]
