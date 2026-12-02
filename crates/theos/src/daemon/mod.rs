@@ -1,6 +1,7 @@
 //! theosd: the event hub. Owns the journal, the sensors and the cockpit.
 
 pub mod brain;
+pub mod desktop;
 pub mod http;
 pub mod kernel;
 pub mod telemetry;
@@ -214,6 +215,7 @@ pub async fn run() -> Result<()> {
 
     tokio::spawn(telemetry::run(hub.clone()));
     tokio::spawn(kernel::run(hub.clone()));
+    tokio::spawn(desktop::run(hub.clone()));
     let unix = tokio::spawn(unix::serve(hub.clone()));
     let http = tokio::spawn(http::serve(hub.clone()));
 
