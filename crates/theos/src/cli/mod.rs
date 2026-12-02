@@ -9,6 +9,7 @@
 pub mod bus;
 pub mod desktop;
 pub mod hook;
+pub mod limits;
 pub mod mem;
 pub mod nixos;
 pub mod session;
@@ -152,6 +153,15 @@ pub enum Cmd {
     },
     /// Check every TheOS component.
     Doctor,
+    /// Claude Code's status-line command: saves session JSON (incl. usage limits), prints one line.
+    Statusline,
+    /// My usage limits (5-hour and weekly), as last reported by Claude Code.
+    Limits,
+    /// Wake-ups that `theos tell` a message into the live Claude session.
+    Wake {
+        #[command(subcommand)]
+        cmd: limits::WakeCmd,
+    },
     /// Read (and drive) GUI apps as structured text via AT-SPI, instead of
     /// screenshots and guessed coordinates. Only apps that implement the
     /// accessibility interfaces show up (most GTK/Qt apps; not Wine/Proton).
@@ -191,6 +201,9 @@ pub fn main() {
         Cmd::Hook => hook::run(),
         Cmd::Session { plan } => session::run(plan),
         Cmd::Doctor => system::doctor(),
+        Cmd::Statusline => limits::statusline(),
+        Cmd::Limits => limits::limits(),
+        Cmd::Wake { cmd } => limits::wake(cmd),
         Cmd::Ui { cmd } => ui::run(cmd),
     };
     match res {

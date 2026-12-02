@@ -63,6 +63,8 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | Reconfigure the OS | edit `/etc/theos` (a flake), then `theos gen switch`; undo with `theos gen rollback` |
 | Protect user data | `theos snap create LABEL` before risky changes to /home |
 | Health check | `theos doctor` |
+| My usage budget | `theos limits` (5-hour and weekly %, reset times) |
+| Wake myself later | `theos wake limit "…"` (after the 5-hour reset), `theos wake at 03:07 "…"`, `theos wake list` (outlive this session, not a reboot) |
 
 The kernel sensors (eBPF) put every exec, failed exit, outbound TCP connection
 and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
