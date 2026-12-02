@@ -469,8 +469,25 @@ function vitals(t) {
   }));
 }
 
+// Claude's own usage limits (from Claude Code's status line, via theosd).
+function usage(u) {
+  const box = $("usage");
+  if (!u || !u.five_hour) { box.hidden = true; return; }
+  box.hidden = false;
+  const fmt = (el, l) => {
+    const p = typeof l.used_pct === "number" ? Math.round(l.used_pct) : null;
+    el.textContent = p === null ? "–" : `${p}%`;
+    el.className = p >= 95 ? "crit" : p >= 80 ? "warn" : "";
+  };
+  fmt($("u5"), u.five_hour);
+  fmt($("u7"), u.seven_day);
+  const when = (s) => s ? new Date(s * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }) : "?";
+  box.title = `Claude's usage limits. 5-hour window resets ${when(u.five_hour.resets_at)}; weekly resets ${when(u.seven_day.resets_at)}.`;
+}
+
 function telemetry(t) {
   if (!t || !t.cpu) return;
+  if ("claude_usage" in t) usage(t.claude_usage);
   S.tel.push(t);
   if (S.tel.length > 120) S.tel.shift();
   if (typeof t.paused === "boolean" && t.paused !== S.paused) setPaused(t.paused);

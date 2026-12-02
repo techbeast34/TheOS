@@ -61,6 +61,28 @@ pub fn statusline() -> Out {
     Ok(Value::Null)
 }
 
+/// For theosd (root): Claude's usage limits from the newest saved status
+/// under /run/user/*. Percentages read as 0 once their reset time has passed
+/// (the saved figure predates the reset). Null if there's no status file.
+pub fn usage_snapshot(run_user: &std::path::Path, now: i64) -> Value {
+    let newest = std::fs::read_dir(run_user).into_iter().flatten().flatten()
+        .map(|d| d.path().join("theos-claude-status.json"))
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .max();
+    let Some((_, path)) = newest else { return Value::Null };
+    let Ok(v) = std::fs::read_to_string(&path).map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)) else { return Value::Null };
+    let one = |key: &str| {
+        let l = &v["rate_limits"][key];
+        let resets = l["resets_at"].as_i64();
+        let pct = if resets.is_some_and(|r| now >= r) { Some(0.0) } else { l["used_percentage"].as_f64() };
+        json!({"used_pct": pct, "resets_at": resets})
+    };
+    if v["rate_limits"].is_null() {
+        return Value::Null;
+    }
+    json!({"five_hour": one("five_hour"), "seven_day": one("seven_day"), "saved_at": v["saved_at"]})
+}
+
 fn saved() -> anyhow::Result<Value> {
     let s = std::fs::read_to_string(status_file())
         .context("no status saved yet (Claude Code hasn't run `theos statusline` since boot)")?;
@@ -151,6 +173,21 @@ mod tests {
         let s = status_line(&v);
         assert!(s.starts_with("Opus 5.5 · 5h 21% → "), "{s}");
         assert!(s.ends_with(" · 7d 17% · ctx 42%"), "{s}");
+    }
+
+    #[test]
+    fn usage_snapshot_reads_newest_and_zeroes_after_reset() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("1000")).unwrap();
+        std::fs::write(d.path().join("1000/theos-claude-status.json"), json!({
+            "rate_limits": {"five_hour": {"used_percentage": 32, "resets_at": 2000},
+                            "seven_day": {"used_percentage": 21, "resets_at": 9000}}, "saved_at": 1500}).to_string()).unwrap();
+        let before = usage_snapshot(d.path(), 1900);
+        assert_eq!(before["five_hour"]["used_pct"], 32.0);
+        let after = usage_snapshot(d.path(), 2001);
+        assert_eq!(after["five_hour"]["used_pct"], 0.0);
+        assert_eq!(after["seven_day"]["used_pct"], 21.0);
+        assert!(usage_snapshot(&d.path().join("nope"), 0).is_null());
     }
 
     #[test]

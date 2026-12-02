@@ -34,6 +34,8 @@ fn sample_loop(hub: Arc<Hub>) {
     let mut last = Instant::now();
     let mut tick: u64 = 0;
     let mut fs = probe::filesystems();
+    let usage_now = || crate::cli::limits::usage_snapshot(std::path::Path::new("/run/user"), chrono::Utc::now().timestamp());
+    let mut usage = usage_now();
     procs.sample();
 
     loop {
@@ -56,6 +58,9 @@ fn sample_loop(hub: Arc<Hub>) {
         if tick % 30 == 0 {
             fs = probe::filesystems();
         }
+        if tick % 10 == 0 {
+            usage = usage_now();
+        }
 
         let mut ps = procs.sample();
         let nprocs = ps.len();
@@ -73,6 +78,7 @@ fn sample_loop(hub: Arc<Hub>) {
             "host": probe::host(),
             "procs": {"count": nprocs, "top": ps},
             "paused": hub.paused.load(std::sync::atomic::Ordering::Relaxed),
+            "claude_usage": usage,
         }));
     }
 }

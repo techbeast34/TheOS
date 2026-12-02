@@ -70,6 +70,8 @@ button, input { font: inherit; color: inherit; }
 @keyframes pulse { 50% { opacity: .35; } }
 .meter { color: var(--text-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
 .meter span { color: var(--text-primary); font-weight: 600; }
+.meter.usage span.warn { color: var(--warning); }
+.meter.usage span.crit { color: var(--critical); }
 .spacer { flex: 1; }
 .clock { font: 600 15px var(--mono); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 
