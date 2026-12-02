@@ -32,6 +32,23 @@ in
       description = "Per-output role overrides. Unlisted monitors get roles left to right.";
     };
 
+    outputs = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          position = lib.mkOption { type = lib.types.str; example = "2560x0"; description = "Top-left corner in the desktop layout."; };
+          mode = lib.mkOption { type = lib.types.str; default = "preferred"; };
+        };
+      });
+      default = { };
+      example = { "DP-4" = { position = "0x0"; }; "DP-5" = { position = "2560x0"; }; };
+      description = ''
+        Pin outputs to layout positions matching where they physically sit.
+        Unpinned outputs are placed automatically, in whatever order they
+        appear at boot, which can differ between boots. Roles follow
+        left-to-right order, so this also keeps the cockpit on the same screen.
+      '';
+    };
+
     mirrors = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule {
         options = {
