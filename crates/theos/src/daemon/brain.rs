@@ -26,7 +26,7 @@ pub fn cgroup() -> Option<PathBuf> {
 /// which silently defeats the pause key; brain.nix builds tmux without it.
 pub fn contained() -> Result<String> {
     let dir = cgroup().context("no brain cgroup")?;
-    let rel = dir.strip_prefix("/sys/fs/cgroup")?.display().to_string();
+    let rel = format!("/{}", dir.strip_prefix("/sys/fs/cgroup")?.display());
     let (sock, sess) = crate::paths::brain_tmux();
     let out = std::process::Command::new("tmux").args(["-L", &sock, "list-panes", "-s", "-t", &sess, "-F", "#{pane_pid}"]).output()?;
     let mut n = 0;
