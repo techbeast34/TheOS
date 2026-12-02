@@ -116,12 +116,33 @@ fn spawn_browser(role: &str) -> Option<Child> {
 /// — e.g. `theos win close theos-brain` — can't confuse the two).
 fn attach_terminal(app_id: &str, sock: &str, sess: &str, waiting_message: &str) -> Option<Child> {
     let term = std::env::var("THEOS_TERMINAL").unwrap_or_else(|_| "foot".into());
-    let attach = format!(
-        "printf '\\033]2;TheOS\\007'; echo {waiting_message:?}; \
-         until tmux -L {sock} has-session -t {sess} 2>/dev/null; do sleep 1; done; \
-         exec tmux -L {sock} attach -t {sess}"
-    );
-    Command::new(term).args([&format!("--app-id={app_id}"), "--font=monospace:size=12", "--", "sh", "-c", &attach]).spawn().ok()
+    Command::new(term).args([&format!("--app-id={app_id}"), "--font=monospace:size=12", "--", "sh", "-c", &attach_script(sock, sess, waiting_message)]).spawn().ok()
+}
+
+/// Wait for a live Claude and attach: the expected one first, else the
+/// other (brain <-> resume), since either may be the live Claude. Polls
+/// with the shell's builtin `[ -S ]` so that waiting doesn't exec a failing
+/// `tmux has-session` every second (each showed up on HANDS as a failed
+/// tmux, which looked like something killing tmux).
+fn attach_script(sock: &str, sess: &str, waiting_message: &str) -> String {
+    let other = if sock == "brain" { "resume" } else { "brain" };
+    format!(
+        "printf '\\033]2;TheOS\\007'; echo {waiting_message:?}; d=\"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)\"; \
+         while :; do \
+           for s in {sock}:{sess} {other}:{other}; do \
+             k=${{s%%:*}}; n=${{s#*:}}; \
+             if [ -S \"$d/$k\" ] && tmux -L \"$k\" has-session -t \"$n\" 2>/dev/null; then exec tmux -L \"$k\" attach -t \"$n\"; fi; \
+           done; sleep 2; \
+         done"
+    )
+}
+
+/// A Claude terminal window (brain or resume) already on screen, e.g. one
+/// a hand-off opened, which this session doesn't own as a child.
+fn claude_window_exists() -> bool {
+    hypr(&["clients"]).ok().and_then(|c| c.as_array().cloned()).is_some_and(|c| {
+        c.iter().any(|w| matches!(w["class"].as_str(), Some("theos-brain" | "theos-resume")))
+    })
 }
 
 fn spawn_ghost(output: &str) -> Option<Child> {
@@ -191,7 +212,7 @@ impl Session {
             let _ = c.kill();
             let _ = c.wait();
         }
-        if self.terminal.as_mut().is_none_or(|t| t.try_wait().ok().flatten().is_some()) {
+        if self.terminal.as_mut().is_none_or(|t| t.try_wait().ok().flatten().is_some()) && !claude_window_exists() {
             self.terminal = attach_terminal(self.main.app_id, self.main.sock, self.main.sess, self.main.waiting_message);
             if let Some(t) = &self.terminal {
                 place(t.id(), 1, false);
@@ -302,6 +323,17 @@ mod tests {
         assert_eq!(p[0].role, "desk");
         assert_eq!(p[0].workspace, 3);
         assert_eq!(p[2].role, "mind");
+    }
+
+    #[test]
+    fn attach_script_waits_quietly_and_falls_back() {
+        let s = attach_script("brain", "brain", "Waiting…");
+        assert!(s.contains("for s in brain:brain resume:resume"), "{s}");
+        assert!(s.contains("[ -S "), "{s}");
+        assert!(!s.contains("until tmux"), "{s}");
+        // The script must be valid sh.
+        let ok = std::process::Command::new("sh").args(["-n", "-c", &s]).status().unwrap().success();
+        assert!(ok, "{s}");
     }
 
     #[test]
