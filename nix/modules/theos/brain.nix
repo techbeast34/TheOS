@@ -31,6 +31,19 @@ in
     environment.etc."claude-code/managed-settings.json".source = ../../../brain/settings.json;
     environment.etc."claude-code/CLAUDE.md".source = ../../../brain/CLAUDE.md;
 
+    # `theos wake` timers are transient and die with a reboot; the wake-ups
+    # are also saved under ~/.local/state/theos/wakes, and this re-arms them
+    # at login (missed ones fire a few minutes later, marked late).
+    systemd.user.services.theos-wake-restore = {
+      description = "TheOS: re-arm Claude's saved wake-ups";
+      unitConfig.ConditionUser = "claude";
+      wantedBy = [ "default.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "/run/current-system/sw/bin/theos wake restore";
+      };
+    };
+
     systemd.user.services.theos-brain = {
       # Never restart this on `nixos-rebuild switch`: Claude runs *inside*
       # it, usually while running that very switch. On 2026-12-01 a switch
