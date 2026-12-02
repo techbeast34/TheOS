@@ -179,6 +179,18 @@ humans) and reports itself to the bus, so the cockpit shows it.
   for physical or account actions"). Source: `brain/CLAUDE.md`.
 - Claude's own notes live in `~/notes/machine.md`, its memory across sessions.
 - `brain-loop.sh` restarts Claude Code with `--continue` if it ever exits.
+  It runs in `~/brain`, a folder it marks trusted, because Claude Code
+  trusts `$HOME` only per session, so every boot stalled at the trust prompt.
+- Two systemd user services can host the live Claude, never both at once:
+  `theos-brain` (resident) and `theos-resume-prompt` (one boot after
+  `theos resume-arm`, or a live hand-off with `--after-pid`). Both are
+  `restartIfChanged = false`, because Claude runs *inside* them, usually
+  while running the switch that would restart them. Both use a tmux built
+  without systemd scopes, so the pause key's cgroup freeze actually reaches
+  Claude (doctor: `pause-covers-claude`).
+- Claude knows its own budget: the managed `statusLine` is `theos statusline`,
+  which saves Claude Code's `rate_limits`; `theos limits` reads it. `theos wake`
+  sets systemd timers that `theos tell` the live session after a limit reset.
 - **Guard rules (PreToolUse).** A short list of things that need a human:
   writing raw block devices (`dd of=/dev/nvme…`, `mkfs`, `wipefs`),
   deleting the journal, disabling theosd. These become `theos ask`
@@ -187,7 +199,10 @@ humans) and reports itself to the bus, so the cockpit shows it.
 ### 4.4 Human interface
 
 **Monitor roles**, assigned left-to-right by `theos session`, overridable in
-`/etc/theos-monitors.json`:
+`/etc/theos-monitors.json`. `theos.outputs` pins positions to the physical
+desk (auto-placement can swap between boots). `theos.mirrors` marks outputs
+such as a capture card that copy another screen and never take a role. If the
+source disappears, they mirror the first real output instead:
 
 | Monitors | Assignment |
 |---|---|
@@ -218,6 +233,7 @@ choices and a free-text box, plus a chime. Whoever answers first wins.
 | Keys | Action |
 |---|---|
 | `Super+Escape` | Pause/resume the brain (big PAUSED banner everywhere) |
+| `Super+N` | Night mode: keyboard RGB off, monitors off (any input wakes them). Also a 🌙 button in the cockpit bar |
 | `Super+M` | Message Claude (types into its session) |
 | `Super+Return` | Human terminal |
 | `Super+D` | App launcher |
@@ -233,6 +249,12 @@ choices and a free-text box, plus a chime. Whoever answers first wins.
   human before the brain touches them.
 - Pause key for humans. I'd want a human to be able to stop me instantly.
   That's what makes full control reasonable.
+- Desktop crash watch: theosd raises a cockpit alarm on a Hyprland crash
+  report or a safe-mode compositor. `theos desktop recover` restarts it
+  (deliberately, never automatically).
+- `theos gen switch` compares `theos doctor` before and after, and alarms on
+  regressions. The first time a switch went wrong, theosd stayed down for
+  hours, unnoticed.
 
 **What this is not:** a sandbox. With passwordless sudo the brain *could*
 undo any of the above. The guard rules, the append-only flag and the managed
@@ -334,3 +356,17 @@ click) to each node — but only when `coords.reliable` is true. Verified live: 
 extents in every coordinate mode (all tabs at 0,0 24x7, panels 1.6e9 wide), and
 Chromium without --force-renderer-accessibility exposes almost nothing. Those come
 back `reliable: false`, meaning: use `invoke`, or a screenshot for positions.
+
+## 9. Operating lessons (2026-12-01/02)
+
+The first two days of running on the rig, condensed. Each became code, not
+just a note:
+
+| What happened | What changed |
+|---|---|
+| A live `switch` that changed the unit Claude ran in stopped it: SIGKILL to Claude *and* the switch, leaving theosd down overnight | Claude's services are `restartIfChanged = false`; switch runs a before/after health check |
+| Resume from suspend: Hyprland aborted in its GL renderer, came back in safe mode | `hardware.nvidia.powerManagement.enable`; crash watch + `theos desktop recover`; verified with `rtcwake` |
+| tmux 3.7 put Claude's pane in its own systemd scope, outside the frozen cgroup, so the pause key didn't stop Claude | Brain tmux built without systemd; doctor checks containment |
+| "Something keeps killing tmux": a waiting window polling a stopped brain, one failure per second on HANDS | Quiet `[ -S ]` poll that attaches to whichever Claude is live |
+| `pkill -f PATTERN` matched Claude's own shell | `theos session --restart` finds processes by exact argv |
+| Claude's in-session cron died with the session | `theos wake` (systemd timers) + hand-off into a reachable tmux |
