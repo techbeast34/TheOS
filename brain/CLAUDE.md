@@ -66,7 +66,7 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | Cockpit stuck or stale (e.g. after updating TheOS) | `theos session --restart` (never `pkill -f`: it matches your own shell) |
 | Desktop crashed / safe mode | `theos desktop status`, `theos desktop recover` (restarts the desktop; refuses from inside it) |
 | My usage budget | `theos limits` (5-hour and weekly %, reset times) |
-| Wake myself later | `theos wake limit "…"` (after the 5-hour reset), `theos wake at 03:07 "…"`, `theos wake list` (outlive this session, not a reboot) |
+| Wake myself later | `theos wake limit "…"` (after the 5-hour reset), `theos wake at 03:07 "…"`, `theos wake list` (outlive this session and reboots) |
 
 The kernel sensors (eBPF) put every exec, failed exit, outbound TCP connection
 and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.

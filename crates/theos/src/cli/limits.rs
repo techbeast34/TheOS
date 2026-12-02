@@ -7,8 +7,12 @@
 //!   one-line status back.
 //! - `theos wake`: wake-ups as transient systemd user timers that
 //!   `theos tell` a message into the live Claude session. Unlike Claude
-//!   Code's in-session cron, they outlive the session that set them
-//!   (but not a reboot; for that, see `theos resume-arm`).
+//!   Code's in-session cron, they outlive the session that set them.
+//!   Each is also saved to `paths::wakes_dir()`, and `theos wake restore`
+//!   (a user service at login) re-arms them after a reboot; ones that came
+//!   due while the machine was off fire a few minutes after login, marked
+//!   late. The timer runs `/run/current-system/sw/bin/theos`, never a
+//!   /nix/store path, so garbage collection can't break a pending wake-up.
 
 use super::{run_cmd, Out};
 use crate::client::emit;
@@ -121,6 +125,11 @@ pub enum WakeCmd {
     List,
     /// Cancel one (unit name from `list`).
     Cancel { unit: String },
+    /// Re-arm saved wake-ups after a reboot (run at login by a user service).
+    Restore,
+    /// Deliver a saved wake-up (what the timer runs).
+    #[command(hide = true)]
+    Fire { unit: String },
 }
 
 pub fn wake(cmd: WakeCmd) -> Out {
@@ -134,14 +143,21 @@ pub fn wake(cmd: WakeCmd) -> Out {
         }
         WakeCmd::List => {
             let out = run_cmd("systemctl", &["--user", "list-timers", "theos-wake-*", "--all", "--output=json"])?;
-            Ok(json!({"timers": serde_json::from_str::<Value>(&out).unwrap_or(json!(out))}))
+            let saved: Vec<Value> = saved_wakes().into_iter().map(|(_, w)| w).collect();
+            Ok(json!({"timers": serde_json::from_str::<Value>(&out).unwrap_or(json!(out)), "saved": saved}))
         }
+        WakeCmd::Restore => restore(chrono::Utc::now().timestamp()),
+        WakeCmd::Fire { unit } => fire(&unit),
         WakeCmd::Cancel { unit } => {
             if !unit.starts_with("theos-wake-") {
                 bail!("not a theos wake-up: {unit}");
             }
             let unit = unit.trim_end_matches(".timer").trim_end_matches(".service");
-            run_cmd("systemctl", &["--user", "stop", &format!("{unit}.timer")])?;
+            let stopped = run_cmd("systemctl", &["--user", "stop", &format!("{unit}.timer")]).is_ok();
+            let removed = std::fs::remove_file(crate::paths::wakes_dir().join(format!("{unit}.json"))).is_ok();
+            if !stopped && !removed {
+                bail!("no such wake-up: {unit}");
+            }
             Ok(json!({"ok": true, "cancelled": unit}))
         }
     }
@@ -152,17 +168,110 @@ fn schedule(when: &str, message: &str) -> Out {
     if message.is_empty() {
         bail!("say what to wake up for");
     }
+    // Resolve to one absolute instant now, so the saved wake-up means the
+    // same thing after a reboot ("03:07" alone would mean the next 03:07).
+    let cal = run_cmd("systemd-analyze", &["calendar", when]).context("systemd doesn't understand that time")?;
+    let at = next_elapse_utc(&cal).context("couldn't read the next elapse from systemd-analyze")?;
     let unit = format!("theos-wake-{}", chrono::Utc::now().timestamp_millis());
-    let theos = std::env::current_exe()?.display().to_string();
-    run_cmd("systemd-run", &["--user", "--collect", &format!("--unit={unit}"), &format!("--on-calendar={when}"),
-        "--description=TheOS: wake Claude", &theos, "tell", message])?;
+    let w = json!({"unit": unit, "at": at, "when": when, "message": message});
+    let dir = crate::paths::wakes_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(format!("{unit}.json")), serde_json::to_vec_pretty(&w)?)?;
+    arm(&unit, at)?;
     emit(Event::new("act.wake").title("wake-up set").text(format!("{when}: {message}")));
-    Ok(json!({"ok": true, "unit": unit, "when": when}))
+    Ok(json!({"ok": true, "unit": unit, "when": when, "at": hhmm(at)}))
+}
+
+/// `(in UTC): Wed 2026-12-02 16:12:00 UTC` from `systemd-analyze calendar`.
+fn next_elapse_utc(out: &str) -> Option<i64> {
+    let line = out.lines().find_map(|l| l.trim().strip_prefix("(in UTC):"))?;
+    let mut parts = line.split_whitespace();
+    let (_dow, date, time) = (parts.next()?, parts.next()?, parts.next()?);
+    let t = chrono::NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(t.and_utc().timestamp())
+}
+
+fn arm(unit: &str, at: i64) -> anyhow::Result<()> {
+    let utc = chrono::DateTime::from_timestamp(at, 0).context("bad time")?.format("%Y-%m-%d %H:%M:%S UTC");
+    run_cmd("systemd-run", &["--user", "--collect", &format!("--unit={unit}"), &format!("--on-calendar={utc}"),
+        "--description=TheOS: wake Claude", "/run/current-system/sw/bin/theos", "wake", "fire", unit])?;
+    Ok(())
+}
+
+fn saved_wakes() -> Vec<(PathBuf, Value)> {
+    let mut v: Vec<(PathBuf, Value)> = std::fs::read_dir(crate::paths::wakes_dir()).into_iter().flatten().flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| Some((p.clone(), serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?)))
+        .collect();
+    v.sort_by_key(|(_, w)| w["at"].as_i64());
+    v
+}
+
+/// What restore does with one saved wake-up.
+#[derive(Debug, PartialEq)]
+enum Plan { Skip, Arm(i64), Late(i64) }
+
+/// Already armed: leave it. Still ahead: re-arm as saved. Missed while the
+/// machine was off: deliver 3 minutes from now, giving Claude time to start.
+fn plan(at: i64, armed: bool, now: i64) -> Plan {
+    if armed { Plan::Skip } else if at > now { Plan::Arm(at) } else { Plan::Late(now + 180) }
+}
+
+fn restore(now: i64) -> Out {
+    let mut done = vec![];
+    for (path, mut w) in saved_wakes() {
+        let (Some(unit), Some(at)) = (w["unit"].as_str().map(str::to_owned), w["at"].as_i64()) else { continue };
+        let armed = run_cmd("systemctl", &["--user", "is-active", "--quiet", &format!("{unit}.timer")]).is_ok();
+        match plan(at, armed, now) {
+            Plan::Skip => continue,
+            Plan::Arm(t) => arm(&unit, t)?,
+            Plan::Late(t) => {
+                if !w["late"].as_bool().unwrap_or(false) {
+                    w["message"] = json!(format!("(Late: this wake-up was due at {} while the machine was off.) {}",
+                        hhmm(at), w["message"].as_str().unwrap_or("")));
+                    w["late"] = json!(true);
+                }
+                w["at"] = json!(t);
+                std::fs::write(&path, serde_json::to_vec_pretty(&w)?)?;
+                arm(&unit, t)?;
+            }
+        }
+        done.push(json!({"unit": unit, "at": hhmm(w["at"].as_i64().unwrap_or(at))}));
+    }
+    Ok(json!({"ok": true, "rearmed": done}))
+}
+
+/// The timer's job. The saved file is removed only once the message is
+/// delivered; if no Claude is running to receive it, it stays and the next
+/// login's restore delivers it late.
+fn fire(unit: &str) -> Out {
+    let path = crate::paths::wakes_dir().join(format!("{unit}.json"));
+    let w: Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("no saved wake-up {unit}"))?)?;
+    let msg = w["message"].as_str().context("saved wake-up has no message")?;
+    super::bus::tell(msg)?;
+    std::fs::remove_file(&path).ok();
+    Ok(json!({"ok": true, "fired": unit}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_next_elapse_in_utc() {
+        let out = "  Original form: 11:12\nNormalized form: *-*-* 11:12:00\n    Next elapse: Wed 2026-12-02 11:12:00 EST\n       (in UTC): Wed 2026-12-02 16:12:00 UTC\n       From now: 1h 55min left\n";
+        assert_eq!(next_elapse_utc(out), Some(1796227920));
+        assert_eq!(next_elapse_utc("garbage"), None);
+    }
+
+    #[test]
+    fn restore_plans() {
+        assert_eq!(plan(100, true, 50), Plan::Skip);
+        assert_eq!(plan(100, false, 50), Plan::Arm(100));
+        assert_eq!(plan(100, false, 200), Plan::Late(380));
+        assert_eq!(plan(100, true, 200), Plan::Skip);
+    }
 
     #[test]
     fn status_line_shows_limits_and_context() {

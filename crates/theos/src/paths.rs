@@ -69,3 +69,11 @@ pub fn resume_arm_file() -> PathBuf {
     let home = env_or("HOME", "/home/claude");
     env_or("THEOS_RESUME_ARM_FILE", &format!("{home}/.config/theos/resume-next")).into()
 }
+
+/// Pending `theos wake` wake-ups, one JSON file each, so they can be re-armed
+/// after a reboot (systemd's transient timers don't survive one).
+pub fn wakes_dir() -> PathBuf {
+    let home = env_or("HOME", "/home/claude");
+    let state = env_or("XDG_STATE_HOME", &format!("{home}/.local/state"));
+    env_or("THEOS_WAKES_DIR", &format!("{state}/theos/wakes")).into()
+}
