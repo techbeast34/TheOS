@@ -33,6 +33,10 @@ pub fn http_addr() -> String {
 /// repository Claude owns, and a NixOS-managed file placed inside it would
 /// be rewritten on every `nixos-rebuild switch`, leaving stray build
 /// artifacts in the repo's working tree.
+pub fn mirrors_file() -> PathBuf {
+    env_or("THEOS_MIRRORS_FILE", "/etc/theos-mirrors.json").into()
+}
+
 pub fn monitors_file() -> PathBuf {
     env_or("THEOS_MONITORS_FILE", "/etc/theos-monitors.json").into()
 }
