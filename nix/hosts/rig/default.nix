@@ -11,6 +11,8 @@
   console.keyMap = "us";
 
   boot.loader.systemd-boot.enable = true;
+  # Keep the boot menu short: the 5 newest generations are enough to roll back.
+  boot.loader.systemd-boot.configurationLimit = 5;
   boot.loader.efi.canTouchEfiVariables = true;
 
   fileSystems = let
