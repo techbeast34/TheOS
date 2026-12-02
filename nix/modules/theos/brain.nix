@@ -31,6 +31,13 @@ in
     environment.etc."claude-code/CLAUDE.md".source = ../../../brain/CLAUDE.md;
 
     systemd.user.services.theos-brain = {
+      # Never restart this on `nixos-rebuild switch`: Claude runs *inside*
+      # it, usually while running that very switch. On 2026-12-01 a switch
+      # that changed this unit stopped it, SIGKILLed Claude and the switch
+      # itself mid-activation, and left theosd stopped. Changes apply on the
+      # next start (login/reboot).
+      restartIfChanged = false;
+      stopIfChanged = false;
       description = "TheOS brain (Claude Code in tmux session 'brain')";
       unitConfig.ConditionUser = "claude";
       environment = {
@@ -53,6 +60,13 @@ in
     # services to start. Never both: that would recreate the "two Claudes
     # at once" problem the owner already asked to avoid once.
     systemd.user.services.theos-resume-prompt = {
+      # Never restart this on `nixos-rebuild switch`: Claude runs *inside*
+      # it, usually while running that very switch. On 2026-12-01 a switch
+      # that changed this unit stopped it, SIGKILLed Claude and the switch
+      # itself mid-activation, and left theosd stopped. Changes apply on the
+      # next start (login/reboot).
+      restartIfChanged = false;
+      stopIfChanged = false;
       description = "TheOS: offer to resume an armed Claude session after reboot";
       unitConfig.ConditionUser = "claude";
       environment = {
