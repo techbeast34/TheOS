@@ -49,6 +49,8 @@ in
         Type = "forking";
         ExecStart = "${brainTmux}/bin/tmux -L brain new-session -d -s brain -x 220 -y 60 ${brainLoop}";
         ExecStop = "${brainTmux}/bin/tmux -L brain kill-server";
+        # Leave no stale socket behind: cockpit terminals wait on it.
+        ExecStopPost = "${pkgs.coreutils}/bin/rm -f /tmp/tmux-%U/brain";
         Restart = "on-failure";
         RestartSec = 5;
       };
@@ -82,6 +84,8 @@ in
         Type = "forking";
         ExecStart = "${brainTmux}/bin/tmux -L resume new-session -d -s resume -x 220 -y 60 ${resumePrompt}";
         ExecStop = "${brainTmux}/bin/tmux -L resume kill-server";
+        # Leave no stale socket behind: cockpit terminals wait on it.
+        ExecStopPost = "${pkgs.coreutils}/bin/rm -f /tmp/tmux-%U/resume";
       };
     };
   };
