@@ -26,10 +26,26 @@ in
     kernelSensors = lib.mkEnableOption "eBPF kernel event sensors (exec, exit, connect, OOM)" // { default = true; };
 
     monitors = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.enum [ "mind" "hands" "desk" "vitals" "mindhands" "all" ]);
+      type = lib.types.attrsOf (lib.types.enum [ "mind" "hands" "desk" "vitals" "mindhands" "all" "mirror" ]);
       default = { };
       example = { "DP-1" = "desk"; "HDMI-A-1" = "mind"; };
       description = "Per-output role overrides. Unlisted monitors get roles left to right.";
+    };
+
+    mirrors = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          source = lib.mkOption { type = lib.types.str; description = "Output to copy, e.g. \"DP-4\"."; };
+          mode = lib.mkOption { type = lib.types.str; default = "preferred"; example = "1920x1080@60"; };
+        };
+      });
+      default = { };
+      example = { "HDMI-A-2" = { source = "DP-4"; mode = "1920x1080@60"; }; };
+      description = ''
+        Outputs that show a copy of another output instead of a cockpit role
+        (e.g. a capture card). Hyprland mirrors them; `theos session` gives
+        them no role, so they never displace MIND/HANDS/DESK.
+      '';
     };
 
     humanUser = lib.mkOption {
@@ -65,7 +81,7 @@ in
       commands = [{ command = "ALL"; options = [ "NOPASSWD" ]; }];
     }];
 
-    environment.etc."theos-monitors.json".text = builtins.toJSON cfg.monitors;
+    environment.etc."theos-monitors.json".text = builtins.toJSON (cfg.monitors // lib.mapAttrs (_: _: "mirror") cfg.mirrors);
 
     systemd.services.theosd = {
       description = "TheOS daemon: journal, sensors, cockpit";
