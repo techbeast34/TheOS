@@ -14,7 +14,34 @@ pub fn cgroup() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("THEOS_BRAIN_CGROUP") {
         return Some(PathBuf::from(p));
     }
-    find(Path::new("/sys/fs/cgroup/user.slice"), &crate::paths::brain_unit(), 0)
+    // The resident brain, or on a resume-arm boot the resume session instead.
+    [crate::paths::brain_unit(), "theos-resume-prompt.service".to_string()]
+        .iter()
+        .find_map(|u| find(Path::new("/sys/fs/cgroup/user.slice"), u, 0))
+}
+
+/// Whether Claude itself (the tmux pane process) lives inside `cgroup()`,
+/// i.e. whether freezing that cgroup actually freezes Claude. tmux built
+/// with systemd support moves every pane into its own `tmux-spawn-*.scope`,
+/// which silently defeats the pause key; brain.nix builds tmux without it.
+pub fn contained() -> Result<String> {
+    let dir = cgroup().context("no brain cgroup")?;
+    let rel = dir.strip_prefix("/sys/fs/cgroup")?.display().to_string();
+    let (sock, sess) = crate::paths::brain_tmux();
+    let out = std::process::Command::new("tmux").args(["-L", &sock, "list-panes", "-s", "-t", &sess, "-F", "#{pane_pid}"]).output()?;
+    let mut n = 0;
+    for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let cg = cg.trim().trim_start_matches("0::");
+        if !cg.starts_with(&rel) {
+            bail!("pane pid {pid} is in {cg}, outside {rel}: the pause key would not freeze it");
+        }
+        n += 1;
+    }
+    if n == 0 {
+        bail!("no panes in tmux -L {sock} session {sess}");
+    }
+    Ok(format!("{n} pane(s) inside {rel}"))
 }
 
 fn find(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {

@@ -174,6 +174,10 @@ pub fn doctor() -> Out {
     check("brain-session", brain, format!("tmux -L {sock} session {sess}"));
     check("brain-cgroup", crate::daemon::brain::cgroup().is_some(),
           crate::daemon::brain::cgroup().map(|p| p.display().to_string()).unwrap_or("not found (needed for pause)".into()));
+    match crate::daemon::brain::contained() {
+        Ok(d) => check("pause-covers-claude", true, d),
+        Err(e) => check("pause-covers-claude", false, format!("{e:#}")),
+    }
     let ok = checks.iter().all(|c| c["ok"] == true);
     Ok(json!({"ok": ok, "checks": checks}))
 }

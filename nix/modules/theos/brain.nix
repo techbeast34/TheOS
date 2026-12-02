@@ -6,6 +6,12 @@ let
   cfg = config.theos;
   brainLoop = pkgs.writeShellScript "theos-brain-loop" (builtins.readFile ../../../brain/brain-loop.sh);
   resumePrompt = pkgs.writeShellScript "theos-resume-prompt" (builtins.readFile ../../../brain/resume-prompt.sh);
+  # tmux built with systemd support moves each pane into its own
+  # tmux-spawn-*.scope, outside the service's cgroup, so the pause key
+  # (which freezes the service cgroup) would never freeze Claude. Build the
+  # brain's tmux server without it. `theos doctor` checks this
+  # (pause-covers-claude).
+  brainTmux = pkgs.tmux.override { withSystemd = false; };
 in
 {
   options.theos.brain = {
@@ -34,8 +40,8 @@ in
       };
       serviceConfig = {
         Type = "forking";
-        ExecStart = "${pkgs.tmux}/bin/tmux -L brain new-session -d -s brain -x 220 -y 60 ${brainLoop}";
-        ExecStop = "${pkgs.tmux}/bin/tmux -L brain kill-server";
+        ExecStart = "${brainTmux}/bin/tmux -L brain new-session -d -s brain -x 220 -y 60 ${brainLoop}";
+        ExecStop = "${brainTmux}/bin/tmux -L brain kill-server";
         Restart = "on-failure";
         RestartSec = 5;
       };
@@ -56,8 +62,8 @@ in
       };
       serviceConfig = {
         Type = "forking";
-        ExecStart = "${pkgs.tmux}/bin/tmux -L resume new-session -d -s resume -x 220 -y 60 ${resumePrompt}";
-        ExecStop = "${pkgs.tmux}/bin/tmux -L resume kill-server";
+        ExecStart = "${brainTmux}/bin/tmux -L resume new-session -d -s resume -x 220 -y 60 ${resumePrompt}";
+        ExecStop = "${brainTmux}/bin/tmux -L resume kill-server";
       };
     };
   };
