@@ -4,7 +4,8 @@
 
 let
   cfg = config.theos;
-  brainLoop = pkgs.writeShellScript "theos-brain-loop" (builtins.readFile ../../../brain/brain-loop.sh);
+  brainLoop = pkgs.writeShellScript "theos-brain-loop"
+    ("export PATH=${pkgs.jq}/bin:$PATH\n" + builtins.readFile ../../../brain/brain-loop.sh);
   resumePrompt = pkgs.writeShellScript "theos-resume-prompt" (builtins.readFile ../../../brain/resume-prompt.sh);
   # tmux built with systemd support moves each pane into its own
   # tmux-spawn-*.scope, outside the service's cgroup, so the pause key
