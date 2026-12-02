@@ -35,6 +35,10 @@
 
   # Override monitor roles here once the outputs are known, e.g.
   # theos.monitors = { "DP-1" = "desk"; "DP-2" = "hands"; "HDMI-A-1" = "mind"; };
+  # Defaults already fit: DP-4 (LG 1440p) = MIND+HANDS, DP-5 (Lenovo) = DESK.
+  # The Elgato HD60 X capture card shows up as a monitor; the owner wants it
+  # to carry a 1080p copy of the cockpit screen.
+  theos.mirrors."HDMI-A-2" = { source = "DP-4"; mode = "1920x1080@60"; };
 
   # This install lives on a USB flash drive, not the rig's NVMe. Flash is
   # slow at small random writes and wears out under them, so keep the two

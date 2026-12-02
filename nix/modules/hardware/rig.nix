@@ -17,7 +17,10 @@
     modesetting.enable = true;
     package = config.boot.kernelPackages.nvidiaPackages.stable;
     nvidiaSettings = false;
-    powerManagement.enable = false;
+    # Save VRAM across suspend. Without this, `systemctl suspend` came back
+    # with a dead GL context and Hyprland aborted on its first frame
+    # (2026-12-01), then restarted in safe mode without TheOS's config.
+    powerManagement.enable = true;
   };
   hardware.graphics = {
     enable = true;

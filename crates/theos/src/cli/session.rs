@@ -8,6 +8,10 @@
 //!   2         : mindhands, desk
 //!   3         : mind, hands, desk
 //!   4+        : mind, hands, desk, vitals, vitals…
+//!
+//! An output overridden to `mirror` (e.g. a capture card; Hyprland's config
+//! does the actual mirroring, see `theos.mirrors`) is left out of the count
+//! and gets no cockpit, so it can't steal MIND from a real monitor.
 
 use super::desktop::{dispatch, hypr};
 use super::Out;
@@ -44,10 +48,11 @@ pub fn default_roles(n: usize) -> Vec<&'static str> {
 
 /// Plan the layout. `outputs` must be sorted left→right.
 pub fn plan(outputs: &[String], overrides: &HashMap<String, String>) -> Vec<Slot> {
-    let roles = default_roles(outputs.len());
+    let is_mirror = |o: &String| overrides.get(o).is_some_and(|r| r == "mirror");
+    let real: Vec<&String> = outputs.iter().filter(|o| !is_mirror(o)).collect();
+    let roles = default_roles(real.len());
     let mut extra_vitals = 0;
-    outputs
-        .iter()
+    real.into_iter()
         .zip(roles)
         .map(|(o, r)| {
             let role = overrides.get(o).cloned().unwrap_or_else(|| r.to_string());
@@ -62,6 +67,7 @@ pub fn plan(outputs: &[String], overrides: &HashMap<String, String>) -> Vec<Slot
             };
             Slot { output: o.clone(), role, workspace }
         })
+        .chain(outputs.iter().filter(|o| is_mirror(o)).map(|o| Slot { output: o.clone(), role: "mirror".into(), workspace: 0 }))
         .collect()
 }
 
@@ -172,7 +178,7 @@ impl Session {
         let _ = std::fs::write(roles_file(), serde_json::to_string(&roles)?);
 
         // Bind workspaces to monitors.
-        for s in &slots {
+        for s in slots.iter().filter(|s| s.role != "mirror") {
             let _ = super::run_cmd("hyprctl", &["keyword", "workspace", &format!("{}, monitor:{}, default:true, persistent:true", s.workspace, s.output)]);
             let _ = dispatch(&["moveworkspacetomonitor", &s.workspace.to_string(), &s.output]);
             if s.role == "all" {
@@ -193,7 +199,7 @@ impl Session {
         }
         for s in &slots {
             let page = match s.role.as_str() {
-                "desk" => None,
+                "desk" | "mirror" => None,
                 r => Some(r),
             };
             if let Some(role) = page {
@@ -239,9 +245,15 @@ pub fn run(plan_only: bool) -> Out {
     // only — the script consumes the arm file the moment it runs) replaces
     // the resident brain for that one boot, rather than adding a second
     // Claude alongside it.
-    let armed = crate::paths::resume_arm_file().exists();
-    let service = if armed { "theos-resume-prompt.service" } else { "theos-brain.service" };
-    let _ = super::run_cmd("systemctl", &["--user", "start", service]);
+    // The resume prompt may also already be running — e.g. the compositor
+    // crashed and restarted mid-boot, re-running this exec-once while the
+    // resumed Claude lives on under systemd. Attach to it; don't add a brain.
+    let resuming = super::run_cmd("systemctl", &["--user", "is-active", "--quiet", "theos-resume-prompt.service"]).is_ok();
+    let armed = resuming || crate::paths::resume_arm_file().exists();
+    if !resuming {
+        let service = if armed { "theos-resume-prompt.service" } else { "theos-brain.service" };
+        let _ = super::run_cmd("systemctl", &["--user", "start", service]);
+    }
     let mut s = Session { main: if armed { RESUME_TERMINAL } else { BRAIN_TERMINAL }, terminal: None, cockpits: vec![], ghosts: vec![] };
     s.apply()?;
 
@@ -289,5 +301,14 @@ mod tests {
         assert_eq!(p[0].role, "desk");
         assert_eq!(p[0].workspace, 3);
         assert_eq!(p[2].role, "mind");
+    }
+
+    #[test]
+    fn mirror_outputs_dont_take_roles() {
+        // Capture card left of two real monitors: they still get the 2-monitor layout.
+        let outs: Vec<String> = ["HDMI-A-2", "DP-4", "DP-5"].map(String::from).to_vec();
+        let o = HashMap::from([("HDMI-A-2".to_string(), "mirror".to_string())]);
+        let r: Vec<_> = plan(&outs, &o).into_iter().map(|s| (s.output, s.role)).collect();
+        assert_eq!(r, vec![("DP-4".into(), "mindhands".into()), ("DP-5".into(), "desk".into()), ("HDMI-A-2".into(), "mirror".into())]);
     }
 }
