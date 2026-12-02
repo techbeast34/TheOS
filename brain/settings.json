@@ -100,5 +100,9 @@
         ]
       }
     ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "theos statusline"
   }
 }

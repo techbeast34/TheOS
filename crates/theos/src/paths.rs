@@ -43,8 +43,19 @@ pub fn brain_unit() -> String {
 }
 
 /// tmux socket name (`tmux -L`) and session holding the brain.
+/// The tmux (socket, session) of the live Claude: the resident brain, or,
+/// on a boot where `theos resume-arm` replaced it, the resume session.
 pub fn brain_tmux() -> (String, String) {
-    (env_or("THEOS_TMUX_SOCKET", "brain"), env_or("THEOS_TMUX_SESSION", "brain"))
+    if let (Ok(s), Ok(n)) = (std::env::var("THEOS_TMUX_SOCKET"), std::env::var("THEOS_TMUX_SESSION")) {
+        return (s, n);
+    }
+    let live = |sock: &str| std::process::Command::new("tmux").args(["-L", sock, "has-session", "-t", sock])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().is_ok_and(|s| s.success());
+    if !live("brain") && live("resume") {
+        return ("resume".into(), "resume".into());
+    }
+    ("brain".into(), "brain".into())
 }
 
 /// Where `theos resume-arm` leaves a session id for `theos session` to find
