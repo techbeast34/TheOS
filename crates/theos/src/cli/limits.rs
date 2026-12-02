@@ -57,6 +57,7 @@ pub fn statusline() -> Out {
         v["saved_at"] = json!(chrono::Utc::now().timestamp());
         let path = status_file();
         let prev: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        keep_missing_limits(&prev, &mut v);
         if let Some(msg) = crossed(&prev, &v) {
             warn(&msg);
         }
@@ -67,6 +68,21 @@ pub fn statusline() -> Out {
     }
     println!("{}", status_line(&v));
     Ok(Value::Null)
+}
+
+/// Claude Code sometimes sends an update without one of the limits (seen
+/// right after a 5-hour reset). Keep the last known figure instead of
+/// blanking `theos limits`, the cockpit meter and the warning baseline.
+fn keep_missing_limits(prev: &Value, v: &mut Value) {
+    for key in ["five_hour", "seven_day"] {
+        let old = &prev["rate_limits"][key];
+        if old.is_object() && !v["rate_limits"][key].is_object() {
+            if !v["rate_limits"].is_object() {
+                v["rate_limits"] = json!({});
+            }
+            v["rate_limits"][key] = old.clone();
+        }
+    }
 }
 
 const THRESHOLDS: [f64; 2] = [80.0, 95.0];
@@ -136,8 +152,9 @@ fn saved() -> anyhow::Result<Value> {
 pub fn limits() -> Out {
     let v = saved()?;
     let now = chrono::Utc::now().timestamp();
+    // A figure saved before its reset time reads as 0 (as in the cockpit).
     let fmt = |l: &Value| json!({
-        "used_pct": l["used_percentage"],
+        "used_pct": if l["resets_at"].as_i64().is_some_and(|r| now >= r) { json!(0) } else { l["used_percentage"].clone() },
         "resets_at": l["resets_at"].as_i64().map(hhmm),
         "resets_in_min": l["resets_at"].as_i64().map(|t| (t - now) / 60),
     });
@@ -319,6 +336,18 @@ mod tests {
         assert!(crossed(&Value::Null, &st(50.0, 2)).is_none());
         let wk = json!({"rate_limits": {"seven_day": {"used_percentage": 80.0, "resets_at": 5}}});
         assert!(crossed(&Value::Null, &wk).unwrap().contains("weekly"));
+    }
+
+    #[test]
+    fn keeps_last_known_limits() {
+        let prev = json!({"rate_limits": {"five_hour": {"used_percentage": 40, "resets_at": 1}, "seven_day": {"used_percentage": 20}}});
+        let mut v = json!({"rate_limits": {"seven_day": {"used_percentage": 21}}});
+        keep_missing_limits(&prev, &mut v);
+        assert_eq!(v["rate_limits"]["five_hour"]["used_percentage"], 40);
+        assert_eq!(v["rate_limits"]["seven_day"]["used_percentage"], 21);
+        let mut bare = json!({"model": {}});
+        keep_missing_limits(&prev, &mut bare);
+        assert_eq!(bare["rate_limits"]["seven_day"]["used_percentage"], 20);
     }
 
     #[test]
