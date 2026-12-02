@@ -78,6 +78,12 @@ pub fn hypr(args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_str(&run_cmd("hyprctl", &a)?)?)
 }
 
+/// Quote one argument for POSIX `sh`, leaving plain words untouched.
+pub fn sh_quote(a: &str) -> String {
+    let plain = !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c));
+    if plain { a.to_string() } else { format!("'{}'", a.replace('\'', r"'\''")) }
+}
+
 pub fn dispatch(args: &[&str]) -> Result<String> {
     let mut a = vec!["dispatch"];
     a.extend_from_slice(args);
@@ -321,7 +327,9 @@ pub fn win(cmd: WinCmd) -> Out {
             if cmd.is_empty() {
                 bail!("nothing to launch");
             }
-            let c = cmd.join(" ");
+            // Hyprland's exec re-parses this string with `sh -c`, so quote each
+            // argument; a bare join(" ") split embedded `sh -c '…'` scripts apart.
+            let c = cmd.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
             let full = match &workspace {
                 Some(w) => format!("[workspace {w}] {c}"),
                 None => c.clone(),
@@ -342,6 +350,15 @@ pub fn win(cmd: WinCmd) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sh_quote_round_trips_through_sh() {
+        let args = ["foot", "--app-id=x", "sh", "-c", "printf \"x\"; exec foo 'bar'", "", "a b"];
+        let line = args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+        let out = std::process::Command::new("sh").args(["-c", &format!("for a in {line}; do printf '%s\\0' \"$a\"; done")]).output().unwrap();
+        let got: Vec<String> = String::from_utf8(out.stdout).unwrap().split('\0').map(String::from).collect();
+        assert_eq!(&got[..args.len()], &args.map(String::from)[..]);
+    }
 
     #[test]
     fn keycodes() {
