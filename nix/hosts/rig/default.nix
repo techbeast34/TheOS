@@ -49,6 +49,13 @@
   # to carry a 1080p copy of the cockpit screen.
   theos.mirrors."HDMI-A-2" = { source = "DP-4"; mode = "1920x1080@60"; };
 
+  # The owner's Yeelight LED strip (a peripheral Claude may control). In
+  # "music mode" the strip connects *to* us and then takes fast updates, so
+  # let exactly that device reach exactly that port; nothing else changes.
+  networking.firewall.extraCommands = ''
+    iptables -A nixos-fw -p tcp -s 192.168.50.60 --dport 55440 -j nixos-fw-accept
+  '';
+
   # This install lives on a USB flash drive, not the rig's NVMe. Flash is
   # slow at small random writes and wears out under them, so keep the two
   # biggest sources off it: Nix's build scratch space, and how often /home
