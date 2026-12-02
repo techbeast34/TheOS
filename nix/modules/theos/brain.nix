@@ -75,6 +75,10 @@ in
         THEOS = "1";
       };
       serviceConfig = {
+        # The flake dir: trusted by Claude Code. $HOME is a home folder, which
+        # Claude Code trusts only per session, so a resumed Claude would stop
+        # at a "trust this folder?" prompt and swallow `theos tell` input.
+        WorkingDirectory = cfg.flakePath;
         Type = "forking";
         ExecStart = "${brainTmux}/bin/tmux -L resume new-session -d -s resume -x 220 -y 60 ${resumePrompt}";
         ExecStop = "${brainTmux}/bin/tmux -L resume kill-server";
