@@ -236,7 +236,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::new(dir.path().to_path_buf());
         let mut rx = hub.events.subscribe();
-        let a = hub.emit(Event::new("say").text("hello"));
+        let a = hub.emit(Event::new("brain.text").text("hello"));
         let b = hub.emit(Event::new("kernel.exec").text("ls"));
         assert_eq!(b.id, a.id + 1);
         assert_eq!(rx.recv().await.unwrap().text, "hello");

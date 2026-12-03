@@ -129,7 +129,6 @@ humans) and reports itself to the bus, so the cockpit shows it.
 | `theos mem read <pid> <addr> <len>` | Read process memory (hex + ascii) |
 | `theos mem write <pid> <addr> <hex>` | Write process memory |
 | `theos mem find <pid> <pattern>` | Search readable regions for bytes/strings |
-| `theos say <text>` | Deprecated (2026-12-02); Claude narrates in its replies. To be removed |
 | `theos ask <question> [-c choice…] [--timeout s]` | Ask the humans; blocks for the answer |
 | `theos screen list` / `theos screen shot [-o OUTPUT]` | Monitors / screenshot (PNG path) |
 | `theos input type\|key\|click\|move …` | Inject keyboard/mouse (ydotool) — shown on the ghost overlay |
@@ -149,7 +148,7 @@ humans) and reports itself to the bus, so the cockpit shows it.
   `answer`, `state`, `history`. Also HTTP+WebSocket for the cockpit.
 - **Event schema.**
   `{"id":42,"ts":"2026-11-30T22:31:07.123Z","kind":"brain.tool.pre","title":"Bash","text":"ls /","data":{…}}`.
-  Kinds are dotted: `brain.*`, `say`, `ask.*`, `act.*` (theos CLI actions),
+  Kinds are dotted: `brain.*`, `ask.*`, `act.*` (theos CLI actions),
   `kernel.*`, `sys.*`. Telemetry is a separate stream, not journaled.
 - **Journal.** Every non-telemetry event, one JSON line, daily files. Only
   root can write. The guard rules in `theos hook` refuse brain commands that

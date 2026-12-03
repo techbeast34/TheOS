@@ -38,7 +38,7 @@ function kindInfo(kind) {
   if (kind === "kernel.oom" || kind === "sys.warn") return ["k-alarm", kind === "kernel.oom" ? "OOM" : "WARN"];
   if (kind.startsWith("brain.tool")) return ["k-tool", kind.endsWith("post") ? "DONE" : "TOOL"];
   if (kind === "brain.thinking") return ["k-think", "THINK"];
-  if (kind === "brain.text" || kind === "say") return ["k-say", kind === "say" ? "SAY" : "TEXT"];
+  if (kind === "brain.text") return ["k-text", "TEXT"];
   if (kind === "brain.prompt") return ["k-prompt", "PROMPT"];
   if (kind.startsWith("brain.")) return ["k-sys", "BRAIN"];
   if (kind.startsWith("act.")) return ["k-act", "ACT"];
@@ -101,21 +101,6 @@ function firehose(ev) {
 }
 
 // ── MIND ────────────────────────────────────────────────────
-function say(ev, fresh) {
-  const now = $("say-now");
-  if (!now) return;
-  const past = $("say-past");
-  if (now.dataset.ts) {
-    const li = el("li");
-    li.append(el("time", null, hhmmss(now.dataset.ts)), document.createTextNode(now.textContent));
-    past.prepend(li);
-    while (past.children.length > 12) past.lastChild.remove();
-  }
-  now.textContent = ev.text;
-  now.dataset.ts = ev.ts;
-  if (fresh) { now.classList.remove("fresh"); void now.offsetWidth; now.classList.add("fresh"); }
-}
-
 function thought(ev) {
   const list = $("thoughts");
   if (!list) return;
@@ -454,8 +439,7 @@ function handle(ev, live) {
   const k = ev.kind;
   if (k === "sys.displays" && live) displaysUpdate(ev.data);
   if (k === "human.displays" && live && ev.data && ev.data.op === "open" && OPENS_PANEL) displaysOpen();
-  if (k === "say") { say(ev, live); }
-  else if (k === "brain.text" || k === "brain.thinking" || k === "brain.prompt" || k === "human.message") { thought(ev); }
+  if (k === "brain.text" || k === "brain.thinking" || k === "brain.prompt" || k === "human.message") { thought(ev); }
   if (k === "brain.prompt" || k === "human.message") { S.working = true; doing("Reading the request…", true); }
   if (k === "brain.tool.pre") {
     S.working = true; S.lastTool = ev;
