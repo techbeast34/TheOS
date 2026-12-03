@@ -3,6 +3,7 @@
 pub mod brain;
 pub mod desktop;
 pub mod http;
+pub mod humaninput;
 pub mod kernel;
 pub mod telemetry;
 pub mod transcript;
@@ -31,6 +32,8 @@ pub struct Hub {
     pub telemetry_history: Mutex<VecDeque<Arc<Value>>>,
     asks: Mutex<HashMap<u64, (Arc<Event>, oneshot::Sender<Value>)>>,
     pub paused: AtomicBool,
+    /// When a human last touched a physical mouse or keyboard (unix ms; 0 = never seen).
+    pub last_human_ms: AtomicU64,
     journal: Mutex<Journal>,
     transcripts: Mutex<HashSet<PathBuf>>,
 }
@@ -47,6 +50,7 @@ impl Hub {
             telemetry_history: Mutex::new(VecDeque::with_capacity(TELEMETRY_HISTORY)),
             asks: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
+            last_human_ms: AtomicU64::new(0),
             journal: Mutex::new(Journal::new(journal_dir)),
             transcripts: Mutex::new(HashSet::new()),
         })
@@ -216,6 +220,7 @@ pub async fn run() -> Result<()> {
     tokio::spawn(telemetry::run(hub.clone()));
     tokio::spawn(kernel::run(hub.clone()));
     tokio::spawn(desktop::run(hub.clone()));
+    tokio::spawn(humaninput::run(hub.clone()));
     let unix = tokio::spawn(unix::serve(hub.clone()));
     let http = tokio::spawn(http::serve(hub.clone()));
 
