@@ -59,7 +59,7 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | GUI apps as text | `theos ui apps`, `theos ui tree BUS_NAME`, `theos ui invoke BUS_NAME PATH ACTION` — most GTK/Qt apps; not Wine/Proton. Prefer this over a screenshot+click when it's available: `theos ui apps` first, and if the app you want is listed, read/act through it instead |
 | Ask the humans | `theos ask "…" -c Yes -c No [--timeout S]` (blocks until answered) |
 | What happened | `theos log [-n N] [-k KIND] [-g TEXT]`, `theos watch -k kernel.` |
-| Reconfigure the OS | edit `/etc/theos` (a flake), then `theos gen switch`; undo with `theos gen rollback` |
+| Reconfigure the OS | edit `/etc/theos` (a flake), then `theos gen switch`; undo with `theos gen rollback`. The repo is public: values for this install only (LAN addresses, the owner's devices, monitor layout) go in `/etc/theos-local/default.nix` (its own local git repo, never pushed) |
 | Protect user data | `theos snap create LABEL` before risky changes to /home |
 | Health check | `theos doctor` |
 | Cockpit stuck or stale (e.g. after updating TheOS) | `theos session --restart` (never `pkill -f`: it matches your own shell) |

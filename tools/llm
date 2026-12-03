@@ -6,11 +6,12 @@
   cat file | llm "summarize"   # stdin is appended to the prompt
   llm --json ...               # print {"backend","model","seconds","tokens","text"}
 """
-import argparse, json, sys, time, urllib.request
+import argparse, json, os, sys, time, urllib.request
 
 BACKENDS = {
     "gpu": ("http://127.0.0.1:11434/api/chat", "qwen3:8b"),
-    "pi":  ("http://192.168.50.66:8080/v1/chat/completions", "rkllm"),
+    # Set in the local install file (/etc/theos-local), not in the public repo.
+    "pi":  (os.environ.get("THEOS_LLM_PI_URL"), "rkllm"),
 }
 
 def stdin_has_data():
@@ -41,6 +42,8 @@ def main():
         ap.error("no prompt")
     name = "pi" if a.pi else "gpu"
     url, model = BACKENDS[name]
+    if not url:
+        sys.exit("llm: no Orange Pi configured (THEOS_LLM_PI_URL, set in /etc/theos-local)")
     if a.model: model = a.model
     msgs = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": prompt}]
     body = {"model": model, "messages": msgs, "stream": False}

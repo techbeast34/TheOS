@@ -129,8 +129,9 @@ pub fn gen(cmd: GenCmd) -> Out {
             let health_before = (!boot).then(health);
             let before = crate::probe::nixos_generation();
             let verb = if boot { "boot" } else { "switch" };
-            emit(Event::new("act.gen").title("REBUILDING SYSTEM").text(format!("nixos-rebuild {verb} --flake {flake}")));
-            let (ok, tail) = stream("rebuild", "nixos-rebuild", &[verb, "--flake", &flake])?;
+            emit(Event::new("act.gen").title("REBUILDING SYSTEM").text(format!("nixos-rebuild {verb} --impure --flake {flake}")));
+            // --impure: lets nix/modules/theos/local.nix read /etc/theos-local.
+            let (ok, tail) = stream("rebuild", "nixos-rebuild", &[verb, "--impure", "--flake", &flake])?;
             let after = crate::probe::nixos_generation();
             emit(Event::new("act.gen").title(if ok { "system rebuilt" } else { "REBUILD FAILED" })
                 .text(format!("generation {before:?} → {after:?}")).data(json!({"ok": ok})));
