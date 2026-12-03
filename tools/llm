@@ -8,10 +8,18 @@
 """
 import argparse, json, os, sys, time, urllib.request
 
+def read_first_line(path):
+    try:
+        with open(path) as f:
+            return f.readline().strip() or None
+    except OSError:
+        return None
+
 BACKENDS = {
     "gpu": ("http://127.0.0.1:11434/api/chat", "qwen3:8b"),
-    # Set in the local install file (/etc/theos-local), not in the public repo.
-    "pi":  (os.environ.get("THEOS_LLM_PI_URL"), "rkllm"),
+    # Set in the local install file (/etc/theos-local -> /etc/theos/llm-pi-url),
+    # not in the public repo. THEOS_LLM_PI_URL overrides it.
+    "pi":  (os.environ.get("THEOS_LLM_PI_URL") or read_first_line("/etc/theos/llm-pi-url"), "rkllm"),
 }
 
 def stdin_has_data():
@@ -43,7 +51,7 @@ def main():
     name = "pi" if a.pi else "gpu"
     url, model = BACKENDS[name]
     if not url:
-        sys.exit("llm: no Orange Pi configured (THEOS_LLM_PI_URL, set in /etc/theos-local)")
+        sys.exit("llm: no Orange Pi configured (/etc/theos/llm-pi-url, set in /etc/theos-local)")
     if a.model: model = a.model
     msgs = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": prompt}]
     body = {"model": model, "messages": msgs, "stream": False}
