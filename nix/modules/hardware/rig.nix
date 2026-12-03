@@ -28,7 +28,30 @@
   };
   theos.nvidia = true;
   environment.sessionVariables.NIXOS_OZONE_WL = "1";
-  environment.systemPackages = [ pkgs.nvtopPackages.nvidia ];
+  environment.systemPackages = [
+    pkgs.nvtopPackages.nvidia
+    # `llm "prompt"` (GPU) or `llm --pi "prompt"` (the Orange Pi's NPU, which
+    # runs its own rkllm server; see ~/notes/machine.md).
+    (pkgs.writeScriptBin "llm" (builtins.readFile ../../../tools/llm))
+  ];
+
+  # ── Local models ─────────────────────────────────────────────
+  # The owner asked (2026-12-02) for local models, so simple work (summaries,
+  # log triage, classification) can run here instead of using Claude's usage.
+  # Ollama on the GPU, reachable only from this machine (127.0.0.1:11434).
+  # The CUDA build is unfree and not on cache.nixos.org; the NixOS CUDA team's
+  # cache has it prebuilt, so nothing compiles on the flash drive.
+  nix.settings = {
+    substituters = [ "https://cache.nixos-cuda.org" ];
+    trusted-public-keys = [ "cache.nixos-cuda.org:74DUi4Ye579gUqzH4ziL9IyiJBlDpMRn9MBN8oNan9M=" ];
+  };
+  services.ollama = {
+    enable = true;
+    package = pkgs.ollama-cuda;
+    loadModels = [ "qwen3:8b" ];
+  };
+  # `llm "prompt"` (GPU) or `llm --pi "prompt"` (the Orange Pi's NPU, which
+  # runs its own rkllm server; see ~/notes/machine.md).
 
   # ── Gaming: it's still the owner's gaming PC ─────────────────
   programs.steam = {
