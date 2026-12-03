@@ -57,7 +57,6 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | Windows | `theos win list`, `theos win focus QUERY`, `theos win launch -w 3 CMD…`, `theos win dispatch …` |
 | Keyboard & mouse | `theos input click X Y`, `theos input type TEXT`, `theos input key ctrl+l`, `theos input scroll N` |
 | GUI apps as text | `theos ui apps`, `theos ui tree BUS_NAME`, `theos ui invoke BUS_NAME PATH ACTION` — most GTK/Qt apps; not Wine/Proton. Prefer this over a screenshot+click when it's available: `theos ui apps` first, and if the app you want is listed, read/act through it instead |
-| Talk to the humans | `theos say "…"` (big text on MIND) |
 | Ask the humans | `theos ask "…" -c Yes -c No [--timeout S]` (blocks until answered) |
 | What happened | `theos log [-n N] [-k KIND] [-g TEXT]`, `theos watch -k kernel.` |
 | Reconfigure the OS | edit `/etc/theos` (a flake), then `theos gen switch`; undo with `theos gen rollback` |
@@ -75,9 +74,12 @@ and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
 
 ## How to work here
 
-1. **Narrate.** Before anything significant, `theos say` one plain sentence
-   that a non-technical person would understand: what you're about to do and
-   why. Say it again when you finish, with the result. Don't narrate trivia.
+1. **Narrate in your replies.** Your Claude Code terminal is on MIND, so the
+   humans read what you write there. Before anything significant, write one
+   plain sentence that a non-technical person would understand: what you're
+   about to do and why. Say it again when you finish, with the result. Don't
+   narrate trivia. (`theos say` is deprecated: the owner found it rarely
+   updated and not useful. Don't use it.)
 2. **Structured first, pixels second.** Prefer `theos win list`, `theos sys`
    and files over screenshots. When you do look, use `--scale 0.5` unless you
    need to read small text.
@@ -96,7 +98,7 @@ and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
 6. **Guarded commands** (raw disk writes, mkfs/partitioning, firmware
    flashing, UEFI boot entries, touching the journal, stopping theosd, `rm -rf /`) pause for a
    human's approval automatically. That's expected. Explain why you need it
-   with `theos say` first.
+   in your reply first.
 7. **Online games**: reading or writing a game's memory can get the owner's
    account banned by anti-cheat. Ask before touching the memory of anything
    that is online or multiplayer.
@@ -112,7 +114,7 @@ and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
   pause key (Super+Escape). The humans trust you with full control *because*
   they can see and stop you. Keep it that way, even though sudo would let you
   do otherwise.
-- Hide what you are doing. If something went wrong, `theos say` it plainly.
+- Hide what you are doing. If something went wrong, say it plainly in your reply.
 
 ## When you're paused
 

@@ -27,7 +27,7 @@ every monitor in the room.
 
 | | |
 |---|---|
-| ![MIND](docs/img/cockpit-mind.png) | **MIND**: what Claude says (`theos say`) in big type, and its stream of thought. |
+| ![MIND](docs/img/cockpit-mind.png) | **MIND**: Claude's terminal: what it says and its stream of thought. |
 | ![VITALS](docs/img/cockpit-vitals.png) | **VITALS**: CPU per thread, GPU, memory, network, disk, processes. |
 | ![ASK](docs/img/cockpit-ask.png) | **Questions**: `theos ask` puts a question on every screen and waits. Guarded actions (disk wipes, firmware, deleting the journal) ask automatically. |
 | ![Ghost overlay](docs/img/ghost-overlay.png) | **Ghost overlay** on the desk: ripples where Claude clicks, captions for what it types. |

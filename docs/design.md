@@ -129,7 +129,7 @@ humans) and reports itself to the bus, so the cockpit shows it.
 | `theos mem read <pid> <addr> <len>` | Read process memory (hex + ascii) |
 | `theos mem write <pid> <addr> <hex>` | Write process memory |
 | `theos mem find <pid> <pattern>` | Search readable regions for bytes/strings |
-| `theos say <text>` | Narrate to the humans (big text on MIND) |
+| `theos say <text>` | Deprecated (2026-12-02); Claude narrates in its replies. To be removed |
 | `theos ask <question> [-c choice…] [--timeout s]` | Ask the humans; blocks for the answer |
 | `theos screen list` / `theos screen shot [-o OUTPUT]` | Monitors / screenshot (PNG path) |
 | `theos input type\|key\|click\|move …` | Inject keyboard/mouse (ydotool) — shown on the ghost overlay |
@@ -174,7 +174,7 @@ humans) and reports itself to the bus, so the cockpit shows it.
   precedence): `bypassPermissions` mode (full control, as the owner asked)
   and hooks on every event → `theos hook`.
 - `/etc/claude-code/CLAUDE.md` (policy memory): the operator manual: what
-  TheOS is, the `theos` commands, conventions ("narrate with `theos say`
+  TheOS is, the `theos` commands, conventions ("narrate in your replies
   before anything significant", "snapshot before risky changes", "ask humans
   for physical or account actions"). Source: `brain/CLAUDE.md`.
 - Claude's own notes live in `~/notes/machine.md`, its memory across sessions.

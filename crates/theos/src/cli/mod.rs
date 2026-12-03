@@ -66,7 +66,8 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: mem::MemCmd,
     },
-    /// Narrate to the humans (large text on the MIND monitor).
+    /// Deprecated: narrate in Claude's own replies instead. Removed in a later version.
+    #[command(hide = true)]
     Say { text: Vec<String> },
     /// Ask the humans a question and wait for the answer.
     Ask {
