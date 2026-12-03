@@ -13,7 +13,8 @@ function el(tag, cls, text) {
   return e;
 }
 const clip = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
-const hhmmss = (ts) => (ts ? ts.slice(11, 19) : "");
+// Local time, like the clock in the bar (event timestamps are UTC).
+const hhmmss = (ts) => (ts ? new Date(ts).toLocaleTimeString([], { hour12: false }) : "");
 const fmtBytes = (b) => {
   if (b == null) return "–";
   const u = ["B", "KB", "MB", "GB"];
