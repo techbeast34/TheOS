@@ -57,7 +57,7 @@ def session():
     emit("brain.thinking", text="The user wants a frame-rate target. First I need ground truth: GPU model, driver, current clocks and "
          "thermals, which monitor is 'main', and whether the game is installed. I'll narrate before touching anything.")
     wait(1.5)
-    emit("say", text="I'm going to check the GPU and the displays first. Nothing will change yet.")
+    emit("brain.text", text="I'm going to check the GPU and the displays first. Nothing will change yet.")
     wait(1.2)
     tool("Bash", "theos sys --pretty", '{"gpu":[{"name":"NVIDIA GeForce RTX 5070","util_pct":3,"vram_used_mb":812,'
          '"vram_total_mb":12227,"temp_c":41,"power_w":18.4,"driver":"580.95"}], "cpu":{"model":"AMD Ryzen 7 9800X3D 8-Core Processor"}}', 0.4)
@@ -69,7 +69,7 @@ def session():
     wait(1.0)
     tool("Grep", "Cyberpunk  in /home/claude/.local/share/Steam/steamapps", "appmanifest_1091500.acf: \"name\" \"Cyberpunk 2077\"", 0.3,
          pattern="Cyberpunk")
-    emit("say", text="The game is installed. I'm launching it through Steam on the desk monitor — you'll see the window appear there.")
+    emit("brain.text", text="The game is installed. I'm launching it through Steam on the desk monitor — you'll see the window appear there.")
     wait(1.0)
     tool("Bash", "theos win launch -w 3 steam steam://rungameid/1091500", '{"ok":true}', 0.3)
     kernel_burst(25)
@@ -91,7 +91,7 @@ def session():
     tool("Bash", "nvidia-smi dmon -c 5 -s pucm", "# gpu   pwr gtemp mtemp    sm   mem   enc   dec  mclk  pclk\n    0   201    67     -    97    61     0     0 14001  2655\n"
          "    0   205    68     -    98    62     0     0 14001  2655", 1.4)
     kernel_burst(6)
-    emit("say", text="The GPU is pegged at 98% — it's the bottleneck, not the CPU. I'll switch DLSS to Balanced and enable frame generation.")
+    emit("brain.text", text="The GPU is pegged at 98% — it's the bottleneck, not the CPU. I'll switch DLSS to Balanced and enable frame generation.")
     wait(1.0)
     pid = random.randint(40000, 60000)
     tool("Bash", f"theos mem find {pid} 120 --as f32 --writable", f'{{"count":1,"hits":[{{"addr":"0x7f3a1c2e40a8","region":"[heap]"}}]}}', 0.9)
@@ -105,7 +105,7 @@ def session():
     emit("kernel.connect", "connect", "steam → 155.133.248.38:27019", addr="155.133.248.38", port=27019)
     tool("Bash", "nvidia-smi dmon -c 5 -s pucm", "    0   188    65     -    91    58     0     0 14001  2610", 1.4)
     emit("brain.text", text="Average 127 fps over 60 s, 1% lows 109. Power dropped 205 → 188 W.")
-    emit("say", text="Done: 127 fps average with DLSS Balanced and frame generation. Before I save these as your defaults — do you want that?")
+    emit("brain.text", text="Done: 127 fps average with DLSS Balanced and frame generation. Before I save these as your defaults — do you want that?")
     wait(0.6)
     emit("brain.stop", "Turn finished", "Claude finished and is waiting.")
 

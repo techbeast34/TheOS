@@ -6,7 +6,6 @@ use serde_json::Value;
 ///
 /// `kind` is a dotted name. Prefixes in use:
 /// - `brain.*`  Claude Code lifecycle (prompt, tool.pre, tool.post, text, thinking, stop)
-/// - `say`      narration from Claude to the humans
 /// - `ask.*`    questions for the humans and their answers
 /// - `act.*`    actions taken through the `theos` CLI
 /// - `kernel.*` eBPF events (exec, exit, connect, oom)
@@ -76,7 +75,7 @@ mod tests {
         let e = Event::new("kernel.exec");
         assert!(e.matches(&[]));
         assert!(e.matches(&["kernel.".into()]));
-        assert!(!e.matches(&["brain.".into(), "say".into()]));
+        assert!(!e.matches(&["brain.".into(), "ask.".into()]));
     }
 
     #[test]
@@ -87,7 +86,7 @@ mod tests {
 
     #[test]
     fn roundtrip_omits_empty() {
-        let e = Event::new("say").text("hi");
+        let e = Event::new("brain.text").text("hi");
         let s = serde_json::to_string(&e).unwrap();
         assert!(!s.contains("title"));
         assert!(!s.contains("data"));

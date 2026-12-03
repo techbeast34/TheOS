@@ -66,9 +66,6 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: mem::MemCmd,
     },
-    /// Deprecated: narrate in Claude's own replies instead. Removed in a later version.
-    #[command(hide = true)]
-    Say { text: Vec<String> },
     /// Ask the humans a question and wait for the answer.
     Ask {
         question: Vec<String>,
@@ -207,7 +204,6 @@ pub fn main() {
         Cmd::Proc { pid, env } => system::proc_info(pid, env),
         Cmd::Kill { pid, signal } => system::kill(pid, &signal),
         Cmd::Mem { cmd } => mem::run(cmd),
-        Cmd::Say { text } => bus::say(&text.join(" ")),
         Cmd::Ask { question, choices, timeout } => bus::ask(&question.join(" "), choices, timeout),
         Cmd::Answer { ask_id, answer } => bus::answer(ask_id, &answer.join(" ")),
         Cmd::Tell { text } => bus::tell(&text.join(" ")),

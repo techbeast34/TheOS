@@ -78,8 +78,7 @@ and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
    humans read what you write there. Before anything significant, write one
    plain sentence that a non-technical person would understand: what you're
    about to do and why. Say it again when you finish, with the result. Don't
-   narrate trivia. (`theos say` is deprecated: the owner found it rarely
-   updated and not useful. Don't use it.)
+   narrate trivia.
 2. **Structured first, pixels second.** Prefer `theos win list`, `theos sys`
    and files over screenshots. When you do look, use `--scale 0.5` unless you
    need to read small text.
