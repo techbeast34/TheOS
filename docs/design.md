@@ -131,7 +131,7 @@ humans) and reports itself to the bus, so the cockpit shows it.
 | `theos mem find <pid> <pattern>` | Search readable regions for bytes/strings |
 | `theos ask <question> [-c choice…] [--timeout s]` | Ask the humans; blocks for the answer |
 | `theos screen list` / `theos screen shot [-o OUTPUT]` | Monitors / screenshot (PNG path) |
-| `theos input type\|key\|click\|move …` | Inject keyboard/mouse (ydotool) — shown on the ghost overlay |
+| `theos input type\|key\|click\|move …` | Inject keyboard/mouse (ydotool) — shown on the ghost overlay. Stops (`act.input.blocked`) while a human is using a physical mouse/keyboard; theosd watches /dev/input and posts `human.input` |
 | `theos win list` / `theos win <dispatch…>` | Hyprland windows / any Hyprland dispatch |
 | `theos watch [-k PREFIX]` | Stream bus events as JSON lines |
 | `theos log [-n N] [-k PREFIX]` | Query the journal |

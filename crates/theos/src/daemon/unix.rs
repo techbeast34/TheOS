@@ -106,6 +106,12 @@ async fn handle(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 let n = req.get("n").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 json!({"ok": true, "events": hub.history(n, &strings(&req, "kinds"))})
             }
+            "human" => {
+                // How long since a human touched the real mouse or keyboard (`theos input` checks this).
+                let last = hub.last_human_ms.load(std::sync::atomic::Ordering::Relaxed);
+                let idle = if last == 0 { None } else { Some(super::humaninput::now_ms().saturating_sub(last)) };
+                json!({"ok": true, "idle_ms": idle})
+            }
             "state" => {
                 let mut s = hub.state();
                 s["ok"] = json!(true);

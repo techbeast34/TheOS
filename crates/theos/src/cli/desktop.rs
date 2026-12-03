@@ -233,7 +233,33 @@ fn cursor() -> Option<(i64, i64)> {
     Some((v["x"].as_i64()?, v["y"].as_i64()?))
 }
 
+/// A human touched the real mouse or keyboard this recently: Claude's input stops.
+pub const HUMAN_GRACE_MS: u64 = 3000;
+
+/// Refuse to inject input while a human is driving, so Claude never fights a person
+/// for the pointer. If theosd can't be reached, input still works (fail open).
+fn human_check(action: &str) -> Result<()> {
+    let idle = crate::client::Bus::connect()
+        .and_then(|mut b| b.call(&json!({"op": "human"}), Some(std::time::Duration::from_millis(500))))
+        .ok()
+        .and_then(|v| v["idle_ms"].as_u64());
+    if let Some(ms) = idle.filter(|ms| *ms < HUMAN_GRACE_MS) {
+        emit(Event::new("act.input.blocked").title("input stopped")
+            .text(format!("{action}: a human is using the mouse or keyboard"))
+            .data(json!({"action": action, "human_idle_ms": ms})));
+        bail!("a human is using the mouse or keyboard right now ({:.1}s ago), so `theos input {action}` stopped instead of fighting them. Let them drive: wait for them, or ask them to do the step.", ms as f64 / 1000.0);
+    }
+    Ok(())
+}
+
 pub fn input(cmd: InputCmd) -> Out {
+    human_check(match &cmd {
+        InputCmd::Type { .. } => "type",
+        InputCmd::Key { .. } => "key",
+        InputCmd::Move { .. } => "move",
+        InputCmd::Click { .. } => "click",
+        InputCmd::Scroll { .. } => "scroll",
+    })?;
     let (title, text, data) = match cmd {
         InputCmd::Type { text } => {
             let t = text.join(" ");
