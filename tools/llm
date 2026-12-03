@@ -2,7 +2,7 @@
 """Send a simple task to a local model instead of using Claude's usage.
 
   llm "prompt"                 # GPU (Ollama, qwen3:8b) by default
-  llm --pi "prompt"            # Orange Pi NPU (Qwen3.5-2B)
+  llm --pi "prompt"            # Orange Pi NPU (Qwen3-4B-Instruct-2507)
   cat file | llm "summarize"   # stdin is appended to the prompt
   llm --json ...               # print {"backend","model","seconds","tokens","text"}
 """
