@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Send a simple task to a local model instead of using Claude's usage.
+
+  llm "prompt"                 # GPU (Ollama, qwen3:8b) by default
+  llm --pi "prompt"            # Orange Pi NPU (Qwen3.5-2B)
+  cat file | llm "summarize"   # stdin is appended to the prompt
+  llm --json ...               # print {"backend","model","seconds","tokens","text"}
+"""
+import argparse, json, sys, time, urllib.request
+
+BACKENDS = {
+    "gpu": ("http://127.0.0.1:11434/api/chat", "qwen3:8b"),
+    "pi":  ("http://192.168.50.66:8080/v1/chat/completions", "rkllm"),
+}
+
+def stdin_has_data():
+    """True for a piped file or a pipe that delivers data within 2 s (an idle
+    inherited pipe, as in an agent's shell, must not block forever)."""
+    import os, select, stat
+    if sys.stdin is None or sys.stdin.isatty():
+        return False
+    mode = os.fstat(sys.stdin.fileno()).st_mode
+    if stat.S_ISREG(mode):
+        return True
+    return stat.S_ISFIFO(mode) and bool(select.select([sys.stdin], [], [], 2.0)[0])
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("prompt", nargs="*")
+    ap.add_argument("--pi", action="store_true", help="use the Orange Pi NPU")
+    ap.add_argument("--model", help="override the model name (GPU only)")
+    ap.add_argument("--system", help="system prompt")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--timeout", type=float, default=300)
+    a = ap.parse_args()
+    prompt = " ".join(a.prompt)
+    if stdin_has_data():
+        data = sys.stdin.read()
+        prompt = f"{prompt}\n\n{data}" if prompt else data
+    if not prompt.strip():
+        ap.error("no prompt")
+    name = "pi" if a.pi else "gpu"
+    url, model = BACKENDS[name]
+    if a.model: model = a.model
+    msgs = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": prompt}]
+    body = {"model": model, "messages": msgs, "stream": False}
+    if name == "gpu":
+        body["think"] = False   # Ollama's native API; skips Qwen3's hidden reasoning
+    req = urllib.request.Request(url, json.dumps(body).encode(),
+                                 {"content-type": "application/json"})
+    t = time.time()
+    with urllib.request.urlopen(req, timeout=a.timeout) as r:
+        d = json.load(r)
+    if name == "gpu":
+        text = d["message"]["content"]
+        d["usage"] = {"completion_tokens": d.get("eval_count")}
+    else:
+        text = d["choices"][0]["message"]["content"]
+    import re; text = re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S).strip()
+    if a.json:
+        print(json.dumps({"backend": name, "model": model, "seconds": round(time.time() - t, 2),
+                          "tokens": d.get("usage", {}).get("completion_tokens"), "text": text}))
+    else:
+        print(text)
+
+if __name__ == "__main__":
+    main()

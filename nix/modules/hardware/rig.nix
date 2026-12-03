@@ -28,7 +28,12 @@
   };
   theos.nvidia = true;
   environment.sessionVariables.NIXOS_OZONE_WL = "1";
-  environment.systemPackages = [ pkgs.nvtopPackages.nvidia ];
+  environment.systemPackages = [
+    pkgs.nvtopPackages.nvidia
+    # `llm "prompt"` (GPU) or `llm --pi "prompt"` (the Orange Pi's NPU, which
+    # runs its own rkllm server; see ~/notes/machine.md).
+    (pkgs.writeScriptBin "llm" (builtins.readFile ../../../tools/llm))
+  ];
 
   # ── Local models ─────────────────────────────────────────────
   # The owner asked (2026-12-02) for local models, so simple work (summaries,
@@ -45,6 +50,8 @@
     package = pkgs.ollama-cuda;
     loadModels = [ "qwen3:8b" ];
   };
+  # `llm "prompt"` (GPU) or `llm --pi "prompt"` (the Orange Pi's NPU, which
+  # runs its own rkllm server; see ~/notes/machine.md).
 
   # ── Gaming: it's still the owner's gaming PC ─────────────────
   programs.steam = {
