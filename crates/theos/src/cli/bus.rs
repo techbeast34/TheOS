@@ -6,12 +6,15 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
+/// Deprecated (owner, 2026-12-02): narration belongs in Claude's replies, which
+/// MIND already shows. Still emits, so nothing breaks before removal.
 pub fn say(text: &str) -> Out {
+    eprintln!("theos say is deprecated and will be removed; narrate in your replies instead");
     if text.trim().is_empty() {
         bail!("nothing to say");
     }
     let id = emit(Event::new("say").text(text)).context("theosd unreachable; nobody heard that")?;
-    Ok(json!({"ok": true, "id": id}))
+    Ok(json!({"ok": true, "id": id, "deprecated": true}))
 }
 
 pub fn ask(question: &str, choices: Vec<String>, timeout: f64) -> Out {
