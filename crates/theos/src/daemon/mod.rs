@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod http;
 pub mod humaninput;
 pub mod kernel;
+pub mod presence;
 pub mod telemetry;
 pub mod transcript;
 pub mod unix;
@@ -34,6 +35,8 @@ pub struct Hub {
     pub paused: AtomicBool,
     /// When a human last touched a physical mouse or keyboard (unix ms; 0 = never seen).
     pub last_human_ms: AtomicU64,
+    /// When a human marked themselves present (unix ms; 0 = not marked). See `presence`.
+    pub present_since_ms: AtomicU64,
     journal: Mutex<Journal>,
     transcripts: Mutex<HashSet<PathBuf>>,
 }
@@ -51,6 +54,7 @@ impl Hub {
             asks: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             last_human_ms: AtomicU64::new(0),
+            present_since_ms: AtomicU64::new(0),
             journal: Mutex::new(Journal::new(journal_dir)),
             transcripts: Mutex::new(HashSet::new()),
         })
@@ -105,6 +109,7 @@ impl Hub {
     pub fn state(&self) -> Value {
         json!({
             "paused": self.paused.load(Ordering::Relaxed),
+            "presence": self.presence(),
             "asks": self.open_asks(),
             "telemetry": *self.telemetry.borrow().clone(),
         })
@@ -221,6 +226,7 @@ pub async fn run() -> Result<()> {
     tokio::spawn(kernel::run(hub.clone()));
     tokio::spawn(desktop::run(hub.clone()));
     tokio::spawn(humaninput::run(hub.clone()));
+    tokio::spawn(presence::run(hub.clone()));
     let unix = tokio::spawn(unix::serve(hub.clone()));
     let http = tokio::spawn(http::serve(hub.clone()));
 

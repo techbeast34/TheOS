@@ -128,6 +128,9 @@ pub enum Cmd {
         #[arg(short, long)]
         grep: Option<String>,
     },
+    /// Is a human here? Read-only: humans set it with the cockpit's
+    /// "I'm here" button. Lapses after 2 h without keyboard/mouse input.
+    Presence,
     /// Freeze the brain (Claude and everything it started).
     Pause,
     /// Thaw the brain.
@@ -225,6 +228,7 @@ pub fn main() {
         Cmd::ResumeArm { session_id, auto, after_pid } => bus::resume_arm_with(&session_id, auto || after_pid.is_some(), after_pid),
         Cmd::Watch { kinds, telemetry } => bus::watch(kinds, telemetry),
         Cmd::Log { n, kinds, grep } => bus::log(n, kinds, grep),
+        Cmd::Presence => bus::presence(),
         Cmd::Pause => bus::pause("pause"),
         Cmd::Resume => bus::pause("resume"),
         Cmd::Toggle => bus::pause("toggle"),

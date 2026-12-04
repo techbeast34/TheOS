@@ -112,6 +112,12 @@ async fn handle(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 let idle = if last == 0 { None } else { Some(super::humaninput::now_ms().saturating_sub(last)) };
                 json!({"ok": true, "idle_ms": idle})
             }
+            // Read-only on purpose: only a human (cockpit button) sets presence.
+            "presence" => {
+                let mut p = hub.presence();
+                p["ok"] = json!(true);
+                p
+            }
             "state" => {
                 let mut s = hub.state();
                 s["ok"] = json!(true);

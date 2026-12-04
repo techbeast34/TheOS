@@ -162,6 +162,14 @@ fn handle_client(hub: &Hub, text: &str) {
                     .data(json!({"op": op, "layout": obj("layout"), "roles": obj("roles")})));
             }
         }
+        Some("presence") => {
+            // The "I'm here" button. Only the cockpit can set presence.
+            match v.get("op").and_then(|x| x.as_str()) {
+                Some("here") => hub.set_presence(true, "cockpit"),
+                Some("away") => hub.set_presence(false, "cockpit"),
+                _ => {}
+            }
+        }
         Some("night") => {
             hub.emit(crate::Event::new("human.night").title("Night mode").text("A human pressed the Night button"));
         }
