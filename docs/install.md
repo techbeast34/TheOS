@@ -1,79 +1,68 @@
-# Installing TheOS on the rig
+# Installing TheOS
 
-Target: AMD Ryzen 7 9800X3D · NVIDIA RTX 5070 · 32 GB DDR5 · UEFI.
+TheOS installs on **any x86-64 PC** with UEFI. NVIDIA (RTX 20-series and
+newer), AMD and Intel graphics are all set up for you; the installer detects
+which one you have. 8 GB of RAM is the minimum, 16 GB+ is comfortable.
 
 > **The install erases the disk you pick.** If Windows (or anything you
 > want to keep) is on that disk, use a different drive or back it up first.
 
+**Just want to look?** Try it in a window first, nothing installed:
+
+```bash
+nix run github:techbeast34/TheOS#vm
+```
+
+(Log in as `human` / `theos`; the VM's disk is a throwaway file.)
+
 ## 0. Firmware (BIOS) settings
 
-- **Secure Boot: off.** NVIDIA's kernel modules and systemd-boot aren't signed
-  for it.
+- **Secure Boot: off.** systemd-boot and NVIDIA's modules aren't signed for it.
 - Boot mode: UEFI (not CSM/legacy).
-- Everything else (EXPO, Resizable BAR, Above-4G decoding) can stay as you
-  like it.
 
-## 1. Boot an installer
+## 1. Make the USB stick
 
-**Option A (recommended): the stock NixOS USB.** No extra tools needed.
-
-1. Download the *minimal* NixOS 26.05 ISO for x86-64 from nixos.org and
-   write it to a USB stick (balenaEtcher, Rufus in DD mode, or `dd`).
-2. Boot it. Ethernet just works; for Wi-Fi run `nmtui`.
-
-**Option B: the TheOS ISO.** On any Linux machine with Nix:
+On any Linux machine with Nix:
 
 ```bash
 nix build github:techbeast34/TheOS#installer-iso
 ```
 
-Write `result/iso/theos-installer*.iso` to a USB stick and boot it.
+Write `result/iso/theos-installer*.iso` to a USB stick (balenaEtcher, Rufus
+in DD mode, or `dd`) and boot from it.
 
 ## 2. Install
 
-Find the target disk:
+The installer starts by itself, like any distro's:
 
-```bash
-lsblk -o NAME,SIZE,MODEL
-```
+1. **Network:** Ethernet just works; for Wi-Fi it opens `nmtui`.
+2. **Disk:** pick one from the list. It will be erased.
+3. **Your login name** (Claude gets its own account, `claude`).
+4. **Confirm**, then it partitions (1 GiB EFI `THEOS-ESP` + btrfs
+   `THEOS-ROOT`), detects the GPU, records this machine's hardware in
+   `/etc/theos-local` and installs (several GB of downloads).
+5. **Your password.**
 
-On the **stock NixOS USB** (Option A):
+Reboot and remove the USB stick.
+
+Prefer the stock NixOS ISO? Boot it, then:
 
 ```bash
 sudo -i
-```
-
-```bash
-nix-shell -p git gptfdisk
-```
-
-```bash
+nix-shell -p git gptfdisk newt pciutils
 git clone https://github.com/techbeast34/TheOS /tmp/theos
+bash /tmp/theos/nix/installer/theos-install.sh
 ```
 
-```bash
-bash /tmp/theos/nix/installer/theos-install.sh /dev/nvme0n1
-```
+### What's where
 
-(If the repository is private, clone it with a GitHub token or copy it over
-on another USB stick.)
-
-On the **TheOS USB** (Option B):
-
-```bash
-sudo theos-install /dev/nvme0n1
-```
-
-The script asks you to type the disk name to confirm, then:
-
-1. makes a 1 GiB EFI partition (`THEOS-ESP`) and a btrfs partition
-   (`THEOS-ROOT`) with subvolumes `@`, `@home`, `@nix`, `@log`, `@theos`;
-2. copies this flake to `/etc/theos` and records the rig's hardware;
-3. runs `nixos-install` (several GB of downloads: the NVIDIA driver,
-   Chromium, Steam, …);
-4. asks you for a password for the `human` account.
-
-Reboot and remove the USB stick.
+- `/etc/theos`: the TheOS flake (the public repo). Claude changes the OS
+  here and runs `theos gen switch`.
+- `/etc/theos-local`: this machine only (its own git repo, never pushed):
+  `hardware-configuration.nix`, `theos.gpu`, your login name, and later
+  your monitor layout and home-network devices. `host` names the flake
+  configuration `theos gen switch` builds (`generic`; the original
+  developer rig is `rig`).
 
 ## 3. First boot
 
@@ -113,7 +102,7 @@ chimes. Click a choice or type an answer.
 ## 5. Changing things
 
 - **Monitor roles:** ask Claude ("make the left monitor the desk"), or set
-  `theos.monitors` in `/etc/theos/nix/hosts/rig/default.nix`.
+  `theos.outputs` in `/etc/theos-local/default.nix`.
 - **Anything about the system:** ask Claude. It edits `/etc/theos`, commits
   the change, and runs `theos gen switch`.
 - **Undo a bad change:** `theos gen rollback`, or pick an older generation

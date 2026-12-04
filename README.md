@@ -53,10 +53,10 @@ Claude (Anthropic) ⇄ Claude Code (user claude, tmux) ─hooks→ theos hook �
 - `cockpit/`: the monitor UI (plain HTML/JS, embedded in theosd)
 - `overlay/`: the ghost overlay (GTK4 layer-shell)
 - `brain/`: Claude's operator manual and managed Claude Code settings
-- `nix/`: NixOS module, rig hardware profile, installer ISO
+- `nix/`: NixOS module, hardware support (NVIDIA / AMD / Intel / VM), hosts (`generic`, `rig`, `vm`), guided installer ISO
 
 Design and reasoning: [docs/design.md](docs/design.md).
-Install: [docs/install.md](docs/install.md).
+Install on any x86-64 PC, or try it in a VM first (`nix run github:techbeast34/TheOS#vm`): [docs/install.md](docs/install.md).
 
 ## Develop
 

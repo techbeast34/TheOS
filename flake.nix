@@ -25,6 +25,7 @@
         default = theos;
       } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         installer-iso = self.nixosConfigurations.installer.config.system.build.isoImage;
+        vm = self.nixosConfigurations.vm.config.system.build.vm;
       });
 
       overlays.default = final: prev: {
@@ -46,8 +47,31 @@
         system = "x86_64-linux";
         modules = [
           self.nixosModules.theos
+          ./nix/modules/hardware
           ./nix/modules/hardware/rig.nix
           ./nix/hosts/rig
+        ];
+      };
+
+      # Any PC: what theos-install sets up by default. The machine's hardware
+      # configuration and GPU come from /etc/theos-local.
+      nixosConfigurations.generic = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.theos
+          ./nix/modules/hardware
+          ./nix/hosts/generic
+        ];
+      };
+
+      # Try TheOS without installing: `nix run github:techbeast34/TheOS#vm`.
+      nixosConfigurations.vm = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.theos
+          ./nix/modules/hardware
+          ./nix/hosts/generic
+          ./nix/hosts/vm.nix
         ];
       };
 

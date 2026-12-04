@@ -17,9 +17,9 @@ use std::process::{Command, Stdio};
 pub enum GenCmd {
     /// All system generations, newest last.
     List,
-    /// Build and activate the flake (default /etc/theos#rig).
+    /// Build and activate the flake (default /etc/theos#HOST, HOST from /etc/theos-local/host, else rig).
     Switch {
-        #[arg(long, default_value = "/etc/theos#rig")]
+        #[arg(long, default_value = "/etc/theos")]
         flake: String,
         /// Build only; activate on next boot.
         #[arg(long)]
@@ -126,6 +126,7 @@ pub fn gen(cmd: GenCmd) -> Out {
             Ok(json!({"current": cur, "generations": g}))
         }
         GenCmd::Switch { flake, boot } => {
+            let flake = with_host(&flake, std::fs::read_to_string("/etc/theos-local/host").ok().as_deref());
             let health_before = (!boot).then(health);
             let before = crate::probe::nixos_generation();
             let verb = if boot { "boot" } else { "switch" };
@@ -175,9 +176,26 @@ pub fn snap(cmd: SnapCmd) -> Out {
     }
 }
 
+/// `/etc/theos` → `/etc/theos#HOST`: the host theos-install recorded, else the rig.
+fn with_host(flake: &str, recorded: Option<&str>) -> String {
+    if flake.contains('#') {
+        return flake.to_string();
+    }
+    let host = recorded.map(str::trim).filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    format!("{flake}#{}", host.unwrap_or("rig"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_picks_the_installed_host() {
+        assert_eq!(with_host("/etc/theos", None), "/etc/theos#rig");
+        assert_eq!(with_host("/etc/theos", Some("generic\n")), "/etc/theos#generic");
+        assert_eq!(with_host("/etc/theos", Some("bad host;rm")), "/etc/theos#rig");
+        assert_eq!(with_host("/etc/theos#vm", Some("generic")), "/etc/theos#vm");
+    }
     use std::collections::BTreeMap;
 
     #[test]
