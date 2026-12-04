@@ -188,8 +188,12 @@ fn spawn_ghost(output: &str) -> Option<Child> {
 }
 
 /// Wait for a window owned by `pid` to appear, then place it.
+///
+/// 90 s, not 20: on a cold boot from a slow disk the first Chromium cockpit
+/// page took longer than 20 s to map (2026-12-02, 2026-12-04), was never
+/// placed, and landed on workspace 2, hiding the Claude terminal on 1.
 fn place(pid: u32, workspace: u32, fullscreen: bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
         let found = hypr(&["clients"])
             .ok()
