@@ -26,6 +26,9 @@
       } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         installer-iso = self.nixosConfigurations.installer.config.system.build.isoImage;
         vm = self.nixosConfigurations.vm.config.system.build.vm;
+      } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-linux") {
+        installer-iso = self.nixosConfigurations.installer-aarch64.config.system.build.isoImage;
+        vm = self.nixosConfigurations.vm-aarch64.config.system.build.vm;
       });
 
       overlays.default = final: prev: {
@@ -55,8 +58,9 @@
 
       # Any PC: what theos-install sets up by default. The machine's hardware
       # configuration and GPU come from /etc/theos-local.
+      # No fixed `system`: the generated hardware configuration sets
+      # nixpkgs.hostPlatform (x86_64-linux or aarch64-linux).
       nixosConfigurations.generic = nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux";
         modules = [
           self.nixosModules.theos
           ./nix/modules/hardware
@@ -66,13 +70,30 @@
 
       # Try TheOS without installing: `nix run github:techbeast34/TheOS#vm`.
       nixosConfigurations.vm = nixpkgs.lib.nixosSystem {
-        system = "x86_64-linux";
         modules = [
           self.nixosModules.theos
           ./nix/modules/hardware
           ./nix/hosts/generic
           ./nix/hosts/vm.nix
         ];
+      };
+
+      # The same VM for ARM: Apple Silicon Macs (UTM), ARM servers.
+      nixosConfigurations.vm-aarch64 = nixpkgs.lib.nixosSystem {
+        modules = [
+          self.nixosModules.theos
+          ./nix/modules/hardware
+          ./nix/hosts/generic
+          ./nix/hosts/vm.nix
+          { nixpkgs.hostPlatform = "aarch64-linux"; }
+        ];
+      };
+
+      # Installer for ARM machines (e.g. a UTM VM on an Apple Silicon Mac).
+      nixosConfigurations.installer-aarch64 = nixpkgs.lib.nixosSystem {
+        system = "aarch64-linux";
+        specialArgs = { theosSrc = self; };
+        modules = [ ./nix/installer ];
       };
 
       # Bootable USB installer: `nix build .#installer-iso`.

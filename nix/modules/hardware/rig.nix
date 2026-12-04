@@ -11,6 +11,11 @@
   # (all set up by ./default.nix for theos.gpu = "nvidia").
   theos.gpu = "nvidia";
 
+  # ── Builds for ARM: the TheOS installer/VM for Apple Silicon Macs ──
+  # Most aarch64 packages come from cache.nixos.org; only TheOS's own
+  # pieces build, under QEMU user-mode emulation.
+  boot.binfmt.emulatedSystems = [ "aarch64-linux" ];
+
   # ── Gaming: it's still the owner's gaming PC ─────────────────
   programs.steam = {
     enable = true;
