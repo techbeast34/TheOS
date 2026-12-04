@@ -269,6 +269,19 @@ $("ask-form").onsubmit = (e) => { e.preventDefault(); answer($("ask").dataset.id
 $("resume").onclick = () => send({ type: "pause", op: "resume" });
 $("night").onclick = () => send({ type: "night" });
 
+// ── presence ────────────────────────────────────────────────
+// "I'm here": a human marks themselves present so Claude knows the session
+// is attended (`theos presence`). Only this button sets it.
+let PRESENT = false;
+function setPresence(here) {
+  PRESENT = !!here;
+  const b = $("presence");
+  b.textContent = PRESENT ? "👋 Here" : "🚶 Away";
+  b.setAttribute("aria-pressed", String(PRESENT));
+  b.classList.toggle("on", PRESENT);
+}
+$("presence").onclick = () => send({ type: "presence", op: PRESENT ? "away" : "here" });
+
 // ── displays panel ──────────────────────────────────────────
 // Drag the monitors to match the desk. `theos session` does the moving
 // (via theosd, as human.displays) and answers with sys.displays events.
@@ -461,6 +474,8 @@ function handle(ev, live) {
     S.asks.delete(ev.data && ev.data.ask_id); renderAsk();
   } else if (k === "human.pause") { setPaused(true); }
   else if (k === "human.resume") { setPaused(false); }
+  else if (k === "human.present") { setPresence(true); }
+  else if (k === "human.away") { setPresence(false); }
   if (k.startsWith("kernel.")) ticker(ev);
   if (live) enqueue(ev);
   setStatus();
@@ -657,6 +672,7 @@ function connect() {
       (msg.state.asks || []).forEach((a) => S.asks.set(a.id, a));
       renderAsk();
       setPaused(msg.state.paused);
+      setPresence(msg.state.presence && msg.state.presence.present);
       S.tel = [];
       (msg.telemetry_history || []).forEach(telemetry);
       setStatus();

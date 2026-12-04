@@ -219,6 +219,7 @@ main[data-role="all"] @keyframes arrive { from { opacity: 0; transform: translat
 .btn { background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; cursor: pointer; font-weight: 600; }
 .btn:hover { border-color: var(--text-secondary); }
 .btn.small { padding: 4px 10px; font-size: 12px; }
+#presence.on { border-color: var(--good); color: var(--good); }
 .btn.primary { background: var(--s-blue); border-color: var(--s-blue); color: #fff; }
 kbd { font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
 

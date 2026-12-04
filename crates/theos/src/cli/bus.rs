@@ -160,6 +160,17 @@ pub fn log(n: usize, kinds: Vec<String>, grep: Option<String>) -> Out {
     Ok(json!({"count": out.len() - skip, "events": &out[skip..]}))
 }
 
+/// Whether a human marked themselves present (attended vs autonomous).
+pub fn presence() -> Out {
+    let mut r = Bus::connect()?.call(&json!({"op": "presence"}), Some(Duration::from_secs(5)))?;
+    let mode = if r["present"] == json!(true) { "attended" } else { "autonomous" };
+    if let Some(o) = r.as_object_mut() {
+        o.insert("ok".into(), json!(true));
+        o.insert("mode".into(), json!(mode));
+    }
+    Ok(r)
+}
+
 pub fn pause(op: &str) -> Out {
     let r = Bus::connect()?.call(&json!({"op": op}), Some(Duration::from_secs(5)))?;
     Ok(json!({"ok": true, "paused": r["paused"]}))
