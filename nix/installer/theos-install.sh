@@ -17,6 +17,9 @@ if [ ! -f "$src/flake.nix" ]; then
   src="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fi
 [ -f "$src/flake.nix" ] || { echo "cannot find the TheOS flake; set THEOS_SRC" >&2; exit 2; }
+# On the ISO /etc/theos-src is a symlink into the Nix store; copy what it
+# points to, not the link.
+src="$(readlink -f "$src")"
 host="${THEOS_HOST:-generic}"
 
 if [ "$(id -u)" != 0 ]; then
@@ -28,19 +31,22 @@ ui=plain
 if command -v whiptail >/dev/null && [ -t 0 ] && [ -z "${THEOS_PLAIN:-}" ]; then ui=whiptail; fi
 title="TheOS installer"
 
-say() { if [ $ui = whiptail ]; then whiptail --title "$title" --msgbox "$1" 14 72; else echo; echo "$1"; fi; }
+say() { if [ $ui = whiptail ]; then whiptail --title "$title" --msgbox "$1" 20 76; else echo; echo "$1"; fi; }
 ask() { # ask PROMPT DEFAULT -> stdout
   if [ $ui = whiptail ]; then whiptail --title "$title" --inputbox "$1" 10 72 "$2" 3>&1 1>&2 2>&3
   else local a; read -r -p "$1 [$2]: " a; echo "${a:-$2}"; fi
 }
 yesno() { if [ $ui = whiptail ]; then whiptail --title "$title" --yesno "$1" 16 72; else local a; read -r -p "$1 [y/N]: " a; [[ "$a" =~ ^[Yy] ]]; fi; }
 
+# GPU from PCI vendor IDs of display-class devices (0300 VGA, 0302 3D,
+# 0380 display). Matching vendor *names* misfires ("compATIble" ≠ ATI).
+# A discrete NVIDIA/AMD card wins over an integrated GPU.
 detect_gpu() {
-  local v; v="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' || true)"
-  if grep -qi 'nvidia' <<<"$v"; then echo nvidia
-  elif grep -qiE 'amd|ati|radeon' <<<"$v"; then echo amd
-  elif grep -qi 'intel' <<<"$v"; then echo intel
-  elif grep -qiE 'virtio|qxl|bochs|vmware|virtualbox|red hat' <<<"$v"; then echo vm
+  local ids; ids="$(lspci -n 2>/dev/null | awk '$2 ~ /^03(00|02|80):$/ {split($3, v, ":"); print v[1]}')"
+  if grep -qx 10de <<<"$ids"; then echo nvidia
+  elif grep -qx 1002 <<<"$ids"; then echo amd
+  elif grep -qx 8086 <<<"$ids"; then echo intel
+  elif grep -qxE '1af4|1234|1b36|15ad|80ee' <<<"$ids"; then echo vm
   else echo none; fi
 }
 
