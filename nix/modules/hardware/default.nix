@@ -30,7 +30,8 @@ in
       hardware.enableRedistributableFirmware = true;
       hardware.graphics = {
         enable = true;
-        enable32Bit = true; # Steam / Proton, Wine
+        # 32-bit libraries for Steam / Proton / Wine exist only on x86-64.
+        enable32Bit = pkgs.stdenv.hostPlatform.isx86_64;
       };
       environment.sessionVariables.NIXOS_OZONE_WL = "1";
       environment.systemPackages = [
