@@ -76,6 +76,20 @@ pub enum Cmd {
         #[arg(long, default_value_t = 0.0)]
         timeout: f64,
     },
+    /// Offer a task to the humans ("are you there, would you do this?").
+    /// Silence means nobody is here: Claude carries on after the timeout.
+    Handoff {
+        task: Vec<String>,
+        /// Why a human is faster here (shown to them).
+        #[arg(short, long)]
+        why: Option<String>,
+        /// Seconds to wait for someone to take it before Claude carries on.
+        #[arg(long, default_value_t = 90.0)]
+        timeout: f64,
+        /// Once taken, seconds to wait for "Done" before Claude carries on (0 = forever).
+        #[arg(long, default_value_t = 1800.0)]
+        done_timeout: f64,
+    },
     /// Answer an open question (for humans at a terminal).
     Answer { ask_id: u64, answer: Vec<String> },
     /// Type a message into Claude's session (for humans; bound to Super+M).
@@ -205,6 +219,7 @@ pub fn main() {
         Cmd::Kill { pid, signal } => system::kill(pid, &signal),
         Cmd::Mem { cmd } => mem::run(cmd),
         Cmd::Ask { question, choices, timeout } => bus::ask(&question.join(" "), choices, timeout),
+        Cmd::Handoff { task, why, timeout, done_timeout } => bus::handoff(&task.join(" "), why.as_deref(), timeout, done_timeout),
         Cmd::Answer { ask_id, answer } => bus::answer(ask_id, &answer.join(" ")),
         Cmd::Tell { text } => bus::tell(&text.join(" ")),
         Cmd::ResumeArm { session_id, auto, after_pid } => bus::resume_arm_with(&session_id, auto || after_pid.is_some(), after_pid),

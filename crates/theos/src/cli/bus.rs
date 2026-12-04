@@ -12,6 +12,54 @@ pub fn ask(question: &str, choices: Vec<String>, timeout: f64) -> Out {
     Ok(json!({"ok": true, "answer": r["answer"], "by": r["by"], "ask_id": r["ask_id"]}))
 }
 
+/// Offer a task to the humans: "are you there, and would you do this?"
+///
+/// Some steps are faster for a person at the desk than for Claude (reading a
+/// value off a web page, a few clicks, a physical action) because every
+/// screenshot costs tokens and time. This asks whether someone will take it.
+/// Silence means nobody is here: after `timeout` seconds Claude carries on.
+/// Presence is never guessed from the mouse (it picks up vibration).
+///
+/// Returns `{"outcome": "human"|"claude", ...}`. `outcome: "human"` includes
+/// the human's `result` (whatever they typed, or "Done").
+pub fn handoff(task: &str, why: Option<&str>, timeout: f64, done_timeout: f64) -> Out {
+    const TAKE: &str = "I'll do it";
+    const PASS: &str = "You do it";
+    // A timeout comes back as an error; so does a missing daemon (then nobody
+    // can see the question either). Both mean: Claude carries on.
+    let ask = |q: &str, choices: &[&str], t: f64| -> Value {
+        Bus::connect()
+            .and_then(|mut b| b.call(&json!({"op": "ask", "question": q, "choices": choices, "timeout": t}), None))
+            .unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+    };
+    let q = match why {
+        Some(w) => format!("Are you there? Could you do this? {task}\n(Faster for a human: {w}.) If nobody answers in {}s, Claude does it.", timeout as u64),
+        None => format!("Are you there? Could you do this? {task}\nIf nobody answers in {}s, Claude does it.", timeout as u64),
+    };
+    let r = ask(&q, &[TAKE, PASS], timeout);
+    let answer = r["answer"].as_str().unwrap_or("");
+    if r["ok"] == json!(false) || answer.is_empty() {
+        emit(Event::new("handoff.claude").title("Nobody answered: Claude carries on").text(task));
+        return Ok(json!({"ok": true, "outcome": "claude", "reason": "no answer", "detail": r["error"], "task": task}));
+    }
+    if answer == PASS {
+        emit(Event::new("handoff.claude").title("Handed back: Claude does it").text(task));
+        return Ok(json!({"ok": true, "outcome": "claude", "reason": "human passed", "by": r["by"], "task": task}));
+    }
+    // "I'll do it" (or anything typed that isn't "You do it"): wait for the result.
+    let note = if answer == TAKE { None } else { Some(answer.to_string()) };
+    emit(Event::new("handoff.human").title("A human is doing it").text(task));
+    let q2 = format!("Tell Claude when it's done (type the result if there is one): {task}");
+    let r2 = ask(&q2, &["Done", "Couldn't: you take it"], done_timeout);
+    let res = r2["answer"].as_str().unwrap_or("");
+    if r2["ok"] == json!(false) || res.is_empty() || res.starts_with("Couldn't") {
+        let reason = if res.is_empty() { "no result in time" } else { "human handed it back" };
+        emit(Event::new("handoff.claude").title("Back to Claude").text(task));
+        return Ok(json!({"ok": true, "outcome": "claude", "reason": reason, "note": note, "task": task}));
+    }
+    Ok(json!({"ok": true, "outcome": "human", "result": res, "note": note, "by": r2["by"], "task": task}))
+}
+
 pub fn answer(ask_id: u64, answer: &str) -> Out {
     Bus::connect()?.call(&json!({"op": "answer", "ask_id": ask_id, "answer": answer}), Some(Duration::from_secs(5)))?;
     Ok(json!({"ok": true}))

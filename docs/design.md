@@ -130,8 +130,9 @@ humans) and reports itself to the bus, so the cockpit shows it.
 | `theos mem write <pid> <addr> <hex>` | Write process memory |
 | `theos mem find <pid> <pattern>` | Search readable regions for bytes/strings |
 | `theos ask <question> [-c choice…] [--timeout s]` | Ask the humans; blocks for the answer |
+| `theos handoff <task> [-w why] [--timeout s] [--done-timeout s]` | Offer a step to a human; silence means nobody is here and Claude carries on |
 | `theos screen list` / `theos screen shot [-o OUTPUT]` | Monitors / screenshot (PNG path) |
-| `theos input type\|key\|click\|move …` | Inject keyboard/mouse (ydotool) — shown on the ghost overlay. Stops (`act.input.blocked`) while a human is using a physical mouse/keyboard; theosd watches /dev/input and posts `human.input` |
+| `theos input type\|key\|click\|move …` | Inject keyboard/mouse (ydotool) — shown on the ghost overlay. Stops (`act.input.blocked`) while a human is using a physical mouse/keyboard (keys, clicks, scrolls, or ≥6 counts of net movement within 300 ms, so vibration and analog drift don't count); theosd watches /dev/input and posts `human.input` |
 | `theos win list` / `theos win <dispatch…>` | Hyprland windows / any Hyprland dispatch |
 | `theos watch [-k PREFIX]` | Stream bus events as JSON lines |
 | `theos log [-n N] [-k PREFIX]` | Query the journal |
@@ -226,6 +227,14 @@ input devices, so a human never wonders why the mouse moved.
 
 **Asking humans.** `theos ask` raises a modal on every cockpit screen with
 choices and a free-text box, plus a chime. Whoever answers first wins.
+
+**Handing a step to a human.** Some steps take a person seconds but cost
+Claude several screenshots (reading a value off a page, a few clicks, a
+physical action). `theos handoff` asks "are you there? could you do this?"
+with *I'll do it* / *You do it*. Silence is the presence signal: if nobody
+answers before the timeout, nobody is here and Claude does it itself. If a
+human takes it, a second question waits for *Done* (or a typed result, or a
+hand-back). Presence is never guessed from the mouse: a desk bump moves it.
 
 **Human controls** (Hyprland binds):
 

@@ -24,7 +24,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const EVENT_SIZE: usize = 24;
 const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
-const EV_ABS: u16 = 3;
 /// A new `human.input` event only after this much quiet, so the bus isn't flooded.
 const ANNOUNCE_AFTER_IDLE_MS: u64 = 30_000;
 
@@ -41,18 +40,46 @@ pub fn is_physical(name: &str) -> bool {
         .any(|v| n.contains(v))
 }
 
-/// True if a raw input_event is a human action (movement, button, key), not a sync/misc report.
-pub fn is_activity(ev: &[u8]) -> bool {
-    if ev.len() < EVENT_SIZE {
-        return false;
+/// Pointer movement smaller than this (summed |dx|+|dy| within one read) is
+/// treated as vibration or sensor noise, not a hand: a desk bump nudges a
+/// high-DPI mouse by a count or two.
+const MIN_MOVE: i32 = 6;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
+
+/// Movement is summed over this window, so a slow, deliberate hand still counts.
+const MOVE_WINDOW_MS: u64 = 300;
+
+/// Read one batch of raw input_events: (a key/button/scroll happened, net dx, net dy).
+/// Sync/misc reports and analog drift (EV_ABS) are ignored.
+pub fn scan(batch: &[u8]) -> (bool, i32, i32) {
+    let (mut dx, mut dy) = (0i32, 0i32);
+    for ev in batch.chunks_exact(EVENT_SIZE) {
+        let ty = u16::from_ne_bytes([ev[16], ev[17]]);
+        let code = u16::from_ne_bytes([ev[18], ev[19]]);
+        let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
+        match ty {
+            // Key/button events; value 2 is autorepeat, still a held key.
+            EV_KEY => return (true, dx, dy),
+            EV_REL if code == REL_X => dx = dx.saturating_add(value),
+            EV_REL if code == REL_Y => dy = dy.saturating_add(value),
+            // Wheels (REL_WHEEL, REL_HWHEEL and their hi-res forms).
+            EV_REL if value != 0 => return (true, dx, dy),
+            _ => {}
+        }
     }
-    let ty = u16::from_ne_bytes([ev[16], ev[17]]);
-    let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
-    match ty {
-        EV_REL => value != 0,
-        EV_KEY | EV_ABS => true,
-        _ => false,
-    }
+    (false, dx, dy)
+}
+
+/// Net displacement: back-and-forth vibration cancels out, a hand doesn't.
+fn displacement(dx: i32, dy: i32) -> i32 {
+    dx.saturating_abs().saturating_add(dy.saturating_abs())
+}
+
+/// One batch on its own: a key, click or scroll, or at least MIN_MOVE of movement.
+pub fn is_activity(batch: &[u8]) -> bool {
+    let (pressed, dx, dy) = scan(batch);
+    pressed || displacement(dx, dy) >= MIN_MOVE
 }
 
 fn device_name(event_path: &Path) -> Option<String> {
@@ -63,11 +90,18 @@ fn device_name(event_path: &Path) -> Option<String> {
 fn watch_device(hub: Arc<Hub>, path: PathBuf, name: String, live: Arc<Mutex<HashSet<PathBuf>>>) {
     if let Ok(mut f) = std::fs::File::open(&path) {
         let mut buf = [0u8; EVENT_SIZE * 64];
+        let (mut window_start, mut wx, mut wy) = (0u64, 0i32, 0i32);
         while let Ok(n) = f.read(&mut buf) {
             if n == 0 {
                 break;
             }
-            if buf[..n].chunks(EVENT_SIZE).any(is_activity) {
+            let (pressed, dx, dy) = scan(&buf[..n]);
+            let t = now_ms();
+            if t.saturating_sub(window_start) > MOVE_WINDOW_MS {
+                (window_start, wx, wy) = (t, 0, 0);
+            }
+            (wx, wy) = (wx.saturating_add(dx), wy.saturating_add(dy));
+            if pressed || displacement(wx, wy) >= MIN_MOVE {
                 let now = now_ms();
                 let before = hub.last_human_ms.swap(now, Ordering::Relaxed);
                 if now.saturating_sub(before) >= ANNOUNCE_AFTER_IDLE_MS {
@@ -124,11 +158,21 @@ mod tests {
     }
 
     #[test]
-    fn movement_keys_and_clicks_count_sync_does_not() {
-        assert!(is_activity(&ev(EV_REL, 0, 5)));
-        assert!(!is_activity(&ev(EV_REL, 0, 0)));
+    fn keys_clicks_scroll_and_real_movement_count() {
         assert!(is_activity(&ev(EV_KEY, 272, 1)));
-        assert!(is_activity(&ev(EV_ABS, 0, 100)));
+        assert!(is_activity(&ev(EV_KEY, 30, 0)));
+        assert!(is_activity(&ev(EV_REL, 8, -1))); // wheel
+        assert!(is_activity(&[ev(EV_REL, REL_X, 4), ev(EV_REL, REL_Y, -3), ev(0, 0, 0)].concat()));
+        assert!(is_activity(&ev(EV_REL, REL_X, 40)));
+    }
+
+    #[test]
+    fn jitter_drift_and_reports_do_not() {
+        assert!(!is_activity(&[ev(EV_REL, REL_X, 1), ev(EV_REL, REL_Y, -1), ev(0, 0, 0)].concat()));
+        // A vibration: big back-and-forth wobble that goes nowhere.
+        assert!(!is_activity(&[ev(EV_REL, REL_X, 4), ev(EV_REL, REL_X, -4), ev(EV_REL, REL_Y, 3), ev(EV_REL, REL_Y, -2)].concat()));
+        assert!(!is_activity(&ev(EV_REL, REL_X, 0)));
+        assert!(!is_activity(&ev(3, 0, 100))); // EV_ABS: analog stick drift
         assert!(!is_activity(&ev(0, 0, 0))); // EV_SYN
         assert!(!is_activity(&ev(4, 4, 1))); // EV_MSC scan code
         assert!(!is_activity(&[0u8; 10]));
