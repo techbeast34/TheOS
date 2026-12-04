@@ -1,11 +1,11 @@
-# Bootable installer ISO. Boot it, connect to the network, run:
-#   sudo theos-install /dev/nvme0n1
+# Bootable installer ISO. It starts the guided installer on the first console
+# (`theos-install`); Ctrl+C drops to a shell.
 { lib, pkgs, modulesPath, theosSrc, ... }:
 
 let
   install = pkgs.writeShellApplication {
     name = "theos-install";
-    runtimeInputs = with pkgs; [ gptfdisk dosfstools btrfs-progs util-linux git coreutils nixos-install-tools parted ];
+    runtimeInputs = with pkgs; [ gptfdisk dosfstools btrfs-progs util-linux git coreutils nixos-install-tools parted newt pciutils curl networkmanager gawk gnugrep gnused findutils sudo ];
     text = builtins.readFile ./theos-install.sh;
   };
 in
@@ -22,9 +22,16 @@ in
   services.getty.helpLine = lib.mkForce ''
 
     ── TheOS installer ─────────────────────────────────────────────
-    1. Connect to the network (ethernet just works; Wi-Fi: nmtui).
-    2. Find the target disk:      lsblk -o NAME,SIZE,MODEL
-    3. Install (ERASES THAT DISK): sudo theos-install /dev/nvme0n1
+    The guided installer starts on its own. To run it again:
+      sudo theos-install
+    Wi-Fi: nmtui      Disks: lsblk -o NAME,SIZE,MODEL
+  '';
+  # Start the installer on tty1 after autologin, like a distro installer.
+  programs.bash.interactiveShellInit = ''
+    if [ "$(tty)" = /dev/tty1 ] && [ -z "''${THEOS_INSTALLER_RAN:-}" ]; then
+      export THEOS_INSTALLER_RAN=1
+      sudo theos-install || echo "Installer exited. Run 'sudo theos-install' to try again."
+    fi
   '';
   networking.networkmanager.enable = true;
   networking.wireless.enable = lib.mkForce false;

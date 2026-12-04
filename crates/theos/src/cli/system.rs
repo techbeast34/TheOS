@@ -131,6 +131,14 @@ pub fn kill(pid: i32, signal: &str) -> Out {
     Ok(json!({"ok": true, "pid": pid, "signal": sig, "name": name}))
 }
 
+/// Any PCI display device from NVIDIA (vendor 0x10de)?
+fn nvidia_card_present() -> bool {
+    std::fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten().any(|d| {
+        let r = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap_or_default();
+        r("vendor").trim() == "0x10de" && r("class").trim().starts_with("0x03")
+    })
+}
+
 pub fn doctor() -> Out {
     let mut checks = vec![];
     let mut check = |name: &str, ok: bool, detail: String| checks.push(json!({"check": name, "ok": ok, "detail": detail}));
@@ -142,7 +150,9 @@ pub fn doctor() -> Out {
     check("nixos", probe::nixos_generation().is_some(), format!("generation {:?}", probe::nixos_generation()));
     match probe::Gpu::open() {
         Some(g) => check("nvidia", true, g.read().first().map(|d| format!("{} driver {}", d["name"], d["driver"])).unwrap_or_default()),
-        None => check("nvidia", false, "NVML not available (driver not loaded?)".into()),
+        // Only a failure when an NVIDIA card is present but its driver isn't talking.
+        None if nvidia_card_present() => check("nvidia", false, "NVIDIA GPU present but NVML not available (driver not loaded?)".into()),
+        None => check("nvidia", true, "no NVIDIA GPU (not needed)".into()),
     }
     for (bin, why) in [
         ("bpftrace", "kernel sensors"), ("hyprctl", "window control"), ("grim", "screenshots"),

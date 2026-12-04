@@ -293,7 +293,7 @@ for a single-owner machine, *provided* everything stays visible.
 ## 6. Repository layout
 
 ```
-flake.nix                    nixpkgs pin, packages, nixosConfigurations.rig, installer ISO
+flake.nix                    nixpkgs pin, packages, nixosConfigurations (generic, rig, vm), installer ISO, try-it VM
 nix/pkgs/theos.nix           builds the Rust workspace + cockpit
 nix/modules/theos/           the TheOS NixOS module (daemon, brain, display, safety)
 nix/modules/hardware/rig.nix NVIDIA/AMD settings for the owner's rig
