@@ -41,7 +41,7 @@
       </div>
       <div id="displays-stage" class="displays-stage" aria-label="Monitor layout"></div>
       <div id="displays-roles" class="displays-roles"></div>
-      <div id="displays-mirrors" class="displays-note"></div>
+      <div id="displays-mirrors" class="displays-roles"></div>
       <div id="displays-note" class="displays-note" role="status" aria-live="polite"></div>
       <div class="displays-actions">
         <div id="displays-confirm" class="displays-confirm" hidden>
@@ -141,6 +141,19 @@
   </template>
 
   <div id="tip" class="tip" hidden></div>
+  <template id="tpl-memory">
+    <section class="panel m-map">
+      <h2>Physical memory <span class="hint" id="mm-hint">reading…</span></h2>
+      <canvas id="mm-canvas" aria-label="Map of physical RAM, one cell per 2 MB block, colored by what it holds"></canvas>
+    </section>
+    <section class="panel m-side">
+      <h2>What's in RAM</h2>
+      <ul class="mm-legend" id="mm-legend"></ul>
+      <h3>Biggest programs</h3>
+      <ol class="mm-top" id="mm-top"></ol>
+    </section>
+  </template>
   <script src="cockpit.js"></script>
+  <script src="memory.js"></script>
 </body>
 </html>

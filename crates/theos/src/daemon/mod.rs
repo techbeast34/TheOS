@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod http;
 pub mod humaninput;
 pub mod kernel;
+pub mod memmap;
 pub mod presence;
 pub mod telemetry;
 pub mod transcript;

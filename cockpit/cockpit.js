@@ -1,4 +1,4 @@
-// TheOS cockpit. One page, several roles (?role=mind|hands|vitals|mindhands|all).
+// TheOS cockpit. One page, several roles (?role=mind|hands|vitals|mindhands|all|memory).
 // Event data is untrusted text: it is only ever inserted with textContent.
 "use strict";
 
@@ -26,9 +26,9 @@ const fmtBytes = (b) => {
 // ── page assembly ───────────────────────────────────────────
 const TEMPLATES = {
   mind: ["tpl-mind"], hands: ["tpl-hands"], vitals: ["tpl-vitals"],
-  mindhands: ["tpl-mind", "tpl-hands"], all: ["tpl-mind", "tpl-hands"],
+  mindhands: ["tpl-mind", "tpl-hands"], all: ["tpl-mind", "tpl-hands"], memory: ["tpl-memory"],
 };
-const LABELS = { mind: "Mind", hands: "Hands", vitals: "Vitals", mindhands: "Mind · Hands", all: "Cockpit" };
+const LABELS = { mind: "Mind", hands: "Hands", vitals: "Vitals", mindhands: "Mind · Hands", all: "Cockpit", memory: "Memory" };
 for (const t of TEMPLATES[ROLE] || TEMPLATES.all) app.appendChild($(t).content.cloneNode(true));
 app.dataset.role = TEMPLATES[ROLE] ? ROLE : "all";
 $("role-label").textContent = LABELS[app.dataset.role];
@@ -286,7 +286,7 @@ $("presence").onclick = () => send({ type: "presence", op: PRESENT ? "away" : "h
 // Drag the monitors to match the desk. `theos session` does the moving
 // (via theosd, as human.displays) and answers with sys.displays events.
 const DSP = { open: false, mons: [], pos: {}, orig: {}, pins: {}, origPins: {}, choices: [], mirrors: [], pending: null, timer: null };
-const ROLE_LABEL = { mindhands: "MIND · HANDS", mind: "MIND", hands: "HANDS", desk: "DESK", vitals: "VITALS", all: "ALL" };
+const ROLE_LABEL = { mindhands: "MIND · HANDS", mind: "MIND", hands: "HANDS", desk: "DESK", vitals: "VITALS", all: "ALL", memory: "MEMORY" };
 const OPENS_PANEL = ["mind", "mindhands", "all"].includes(app.dataset.role);
 function displaysOpen() {
   DSP.open = true; $("displays").hidden = false;
@@ -308,7 +308,19 @@ function displaysUpdate(d) {
   const err = d.note && !/^(Applied|Saved|Reverted|Nobody)/.test(d.note);
   $("displays-note").textContent = d.note || "";
   $("displays-note").className = "displays-note" + (err ? " err" : "");
-  $("displays-mirrors").textContent = DSP.mirrors.map((m) => `${m.name} (${m.description || "mirror"}) copies ${m.mirror_of}.`).join(" ");
+  // Capture outputs (e.g. the HD60 X): a copy of a screen, or the live RAM map.
+  $("displays-mirrors").replaceChildren(...DSP.mirrors.map((m) => {
+    const l = el("label", "displays-role");
+    const sel = el("select", "mon-role-select");
+    sel.setAttribute("aria-label", `What ${m.name} shows`);
+    const copy = el("option", null, `Copy of ${m.source || m.mirror_of || "the cockpit"}`); copy.value = "mirror";
+    const mem = el("option", null, "RAM map (live)"); mem.value = "memory";
+    sel.append(copy, mem);
+    sel.value = m.shows === "memory" ? "memory" : "mirror";
+    sel.onchange = () => send({ type: "displays", op: "capture", output: m.name, show: sel.value });
+    l.append(el("span", null, `${m.name} (${m.description || "capture"}) shows`), sel);
+    return l;
+  }));
   clearInterval(DSP.timer); DSP.pending = null;
   if (typeof d.pending_s === "number") {
     DSP.pending = Date.now() + d.pending_s * 1000;

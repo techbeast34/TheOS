@@ -88,6 +88,20 @@ main[data-role="vitals"] {
   grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
 }
 main[data-role="vitals"] .v-procs { grid-column: span 2; }
+main[data-role="memory"] { grid-template-columns: minmax(0, 1fr) 380px; grid-template-rows: minmax(0, 1fr); }
+main[data-role="memory"] .m-map { display: flex; flex-direction: column; }
+#mm-canvas { flex: 1; width: 100%; min-height: 0; }
+.mm-legend, .mm-top { list-style: none; margin: 0; padding: 0; }
+.mm-row { display: grid; grid-template-columns: 16px 1fr auto; gap: 10px; align-items: start; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.mm-sw { width: 16px; height: 16px; border-radius: 3px; margin-top: 2px; }
+.mm-sw-hole { background: repeating-linear-gradient(135deg, var(--surface-1) 0 3px, var(--line) 3px 4px); }
+.mm-name { font-weight: 600; }
+.mm-why { color: var(--text-dim); font-size: 12px; }
+.mm-val, .mm-pval { font: 500 14px var(--mono); font-variant-numeric: tabular-nums; }
+.mm-proc { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 4px 0; }
+.mm-pname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm-bar { grid-column: 1 / -1; height: 4px; background: var(--surface-2); border-radius: 2px; }
+.mm-bar > div { height: 100%; background: var(--s-blue); border-radius: 2px; }
 main[data-role="mindhands"] {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1.5fr) minmax(0, 1fr) auto;  /* "now" gets more room (owner, 12-02) */

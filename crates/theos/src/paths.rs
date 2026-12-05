@@ -37,6 +37,13 @@ pub fn mirrors_file() -> PathBuf {
     env_or("THEOS_MIRRORS_FILE", "/etc/theos-mirrors.json").into()
 }
 
+/// What each capture-card output shows: {"HDMI-A-2": "memory"} (missing =
+/// "mirror", the copy configured in `theos.mirrors`). Set from the Displays panel.
+pub fn capture_file() -> PathBuf {
+    let home = env_or("HOME", "/home/claude");
+    env_or("THEOS_CAPTURE_FILE", &format!("{home}/.config/theos/capture.json")).into()
+}
+
 pub fn monitors_file() -> PathBuf {
     env_or("THEOS_MONITORS_FILE", "/etc/theos-monitors.json").into()
 }

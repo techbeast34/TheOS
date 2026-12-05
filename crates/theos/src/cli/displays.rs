@@ -14,6 +14,9 @@
 //!   (they follow left-to-right order).
 //! - `revert`: undo the pending apply now.
 //! - `identify`: show each monitor's name on it in big letters for a few seconds.
+//! - `capture`: choose what a capture output (`theos.mirrors`) shows: a copy
+//!   of its source ("mirror") or the MEMORY page ("memory"). Capture outputs
+//!   are never part of the drag-and-drop layout, whichever they show.
 //! - `open`: (Super+P) the cockpit opens the panel; nothing to do here.
 //!
 //! The saved layout overrides the boot-time positions from `theos.outputs`
@@ -53,7 +56,9 @@ pub struct Mon {
     pub transform: i64,
 }
 
-pub fn parse_monitors(all: &Value) -> (Vec<Mon>, Vec<Value>) {
+/// `capture`: outputs configured as capture outputs. One that isn't mirroring
+/// right now (it shows the MEMORY page) still goes in the second list.
+pub fn parse_monitors(all: &Value, capture: &[String]) -> (Vec<Mon>, Vec<Value>) {
     let mut real = vec![];
     let mut mirrors = vec![];
     // mirrorOf is a monitor id ("1"), not a name.
@@ -68,6 +73,10 @@ pub fn parse_monitors(all: &Value) -> (Vec<Mon>, Vec<Value>) {
         }
         if mirror_of != "none" && !mirror_of.is_empty() {
             mirrors.push(json!({"name": name, "description": m["description"], "mirror_of": name_of(mirror_of)}));
+            continue;
+        }
+        if capture.contains(&name) {
+            mirrors.push(json!({"name": name, "description": m["description"], "mirror_of": null}));
             continue;
         }
         let scale = m["scale"].as_f64().unwrap_or(1.0).max(0.1);
@@ -143,7 +152,42 @@ pub fn rule(m: &Mon, x: i64, y: i64) -> String {
 }
 
 fn current() -> Result<(Vec<Mon>, Vec<Value>)> {
-    Ok(parse_monitors(&hypr(&["monitors", "all"])?))
+    let capture: Vec<String> = super::session::configured_mirrors().keys().cloned().collect();
+    Ok(parse_monitors(&hypr(&["monitors", "all"])?, &capture))
+}
+
+/// What a capture output can show.
+pub const CAPTURE_CHOICES: [&str; 2] = ["mirror", "memory"];
+
+/// Record what capture output `output` shows. Only configured capture outputs.
+fn set_capture(output: &str, show: &str) -> Result<()> {
+    if !super::session::configured_mirrors().contains_key(output) {
+        bail!("{output} isn't a capture output");
+    }
+    if !CAPTURE_CHOICES.contains(&show) {
+        bail!("a capture output can't show {show:?}");
+    }
+    let path = crate::paths::capture_file();
+    let mut v: serde_json::Map<String, Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v.insert(output.to_string(), json!(show));
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&v)?)?;
+    Ok(())
+}
+
+/// Capture outputs as the panel shows them: what each shows and its source.
+fn capture_list(mirrors: &[Value]) -> Vec<Value> {
+    let cfg = super::session::configured_mirrors();
+    let shows = super::session::capture_shows();
+    mirrors.iter().map(|m| {
+        let name = m["name"].as_str().unwrap_or_default();
+        let mut m = m.clone();
+        m["shows"] = json!(shows.get(name).map(String::as_str).unwrap_or("mirror"));
+        m["source"] = cfg.get(name).map(|c| c["source"].clone()).unwrap_or(Value::Null);
+        m
+    }).collect()
 }
 
 /// Move monitors whose position differs. Returns how many moved.
@@ -243,7 +287,7 @@ fn report(pending: Option<u64>, note: &str) {
         note.to_string()
     };
     emit(Event::new("sys.displays").title("Displays").text(text)
-        .data(json!({"monitors": list, "mirrors": mirrors, "role_choices": choices, "pending_s": pending, "note": note})));
+        .data(json!({"monitors": list, "mirrors": capture_list(&mirrors), "capture_choices": CAPTURE_CHOICES, "role_choices": choices, "pending_s": pending, "note": note})));
 }
 
 fn identify(mons: &[Mon]) {
@@ -296,6 +340,14 @@ fn handle(d: &Value, pending: &Arc<Mutex<Option<Pending>>>, id: u64, relayout: &
         "query" | "open" => report(pending.lock().unwrap().as_ref().map(|_| CONFIRM_S), ""),
         "identify" => {
             identify(&current()?.0);
+        }
+        "capture" => {
+            let (out, show) = (d["output"].as_str().unwrap_or(""), d["show"].as_str().unwrap_or(""));
+            set_capture(out, show)?;
+            let _ = relayout.send(());
+            std::thread::sleep(Duration::from_millis(2500));
+            let what = if show == "memory" { "the live RAM map" } else { "a copy of its screen" };
+            report(pending.lock().unwrap().as_ref().map(|_| CONFIRM_S), &format!("Saved. {out} now shows {what}."));
         }
         "apply" => {
             let (mons, _) = current()?;
@@ -358,7 +410,7 @@ pub fn list() -> Out {
     let v: Vec<Value> = mons.iter().map(|m| json!({"name": m.name, "description": m.description, "x": m.x, "y": m.y, "w": m.w, "h": m.h, "role": roles.get(&m.name)})).collect();
     let pins = saved_roles();
     let saved: BTreeMap<String, Value> = saved().into_iter().map(|(n, (x, y))| (n.clone(), json!({"x": x, "y": y, "role": pins.get(&n)}))).collect();
-    Ok(json!({"monitors": v, "mirrors": mirrors, "saved": saved, "saved_file": crate::paths::layout_file()}))
+    Ok(json!({"monitors": v, "mirrors": capture_list(&mirrors), "saved": saved, "saved_file": crate::paths::layout_file()}))
 }
 
 /// `theos displays open` (Super+P): ask the cockpit to open the panel.
@@ -413,11 +465,25 @@ mod tests {
             {"name": "DP-5", "description": "Lenovo", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 2560, "y": 0, "scale": 1.25, "transform": 1, "mirrorOf": "none", "disabled": false},
             {"name": "HDMI-A-2", "description": "Elgato", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "1", "disabled": false}
         ]);
-        let (real, mirrors) = parse_monitors(&all);
+        let (real, mirrors) = parse_monitors(&all, &[]);
         assert_eq!(real.len(), 2);
         assert_eq!(mirrors[0]["mirror_of"], "DP-4");
         assert_eq!((real[1].w, real[1].h), (864, 1536)); // rotated, scaled
         assert_eq!(rule(&real[0], 1920, 0), "DP-4,2560x1440@143.970,1920x0,1");
         assert_eq!(rule(&real[1], 0, 0), "DP-5,1920x1080@60.000,0x0,1.25,transform,1");
+    }
+
+    #[test]
+    fn capture_output_showing_memory_stays_out_of_the_layout() {
+        let all = json!([
+            {"id": 1, "name": "DP-4", "description": "LG", "width": 2560, "height": 1440, "refreshRate": 240.0, "x": 0, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "none", "disabled": false},
+            {"id": 2, "name": "HDMI-A-2", "description": "Elgato", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 20000, "y": 0, "scale": 1.0, "transform": 0, "mirrorOf": "none", "disabled": false}
+        ]);
+        let (real, mirrors) = parse_monitors(&all, &["HDMI-A-2".to_string()]);
+        assert_eq!(real.len(), 1);
+        assert_eq!(mirrors[0]["name"], "HDMI-A-2");
+        assert!(mirrors[0]["mirror_of"].is_null());
+        // Without the capture list it would be a real monitor (and break the layout check).
+        assert_eq!(parse_monitors(&all, &[]).0.len(), 2);
     }
 }
