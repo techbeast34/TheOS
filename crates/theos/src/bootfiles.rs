@@ -127,6 +127,32 @@ pub fn check(esp: &Path) -> anyhow::Result<Value> {
     }))
 }
 
+/// `check`, escalating with `sudo -n` when the ESP is root-only (it is
+/// mounted umask=0077). Runs this same binary as `theos boot-check`.
+pub fn check_privileged(esp: &Path) -> anyhow::Result<Value> {
+    if unsafe { libc::geteuid() } == 0 || std::fs::read_dir(esp).is_ok() {
+        return check(esp);
+    }
+    let me = std::env::current_exe()?;
+    let out = std::process::Command::new("sudo")
+        .args(["-n"]).arg(&me).args(["boot-check", "--esp"]).arg(esp)
+        .output()?;
+    serde_json::from_slice(&out.stdout)
+        .map_err(|_| anyhow::anyhow!("sudo boot-check: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// One line for `theos doctor` and the post-switch check.
+pub fn summary(v: &Value) -> String {
+    match v["broken"].as_array() {
+        Some(b) if !b.is_empty() => format!(
+            "{} of {} boot entries are missing files (first: {} needs {}). Fix: {}",
+            b.len(), v["entries"], b[0]["entry"].as_str().unwrap_or("?"),
+            b[0]["missing"][0].as_str().unwrap_or("?"), v["fix"].as_str().unwrap_or("")),
+        _ if v["ok"] == true => format!("{} boot entries, all files present on {}", v["entries"], v["esp"].as_str().unwrap_or("?")),
+        _ => format!("no boot entries found on {}", v["esp"].as_str().unwrap_or("?")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

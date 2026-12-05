@@ -114,6 +114,23 @@ fn post_check(before: &std::collections::BTreeMap<String, bool>) -> Value {
     json!({"ok": r.is_empty(), "regressions": r})
 }
 
+/// After any rebuild: flush the writes to the (USB flash) ESP, then make sure
+/// every boot entry can still find its kernel. A rebuild that "succeeds" but
+/// leaves the boot menu broken is only discovered at the next reboot.
+fn boot_files_after_switch() -> Value {
+    let _ = std::process::Command::new("sync").status();
+    match crate::bootfiles::check_privileged(std::path::Path::new("/boot")) {
+        Ok(v) => {
+            if v["ok"] != true {
+                emit(Event::new("sys.warn").title("Boot menu is broken")
+                    .text(format!("The next reboot would fail. {}", crate::bootfiles::summary(&v))));
+            }
+            v
+        }
+        Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+    }
+}
+
 pub fn gen(cmd: GenCmd) -> Out {
     match cmd {
         GenCmd::List => {
@@ -137,7 +154,8 @@ pub fn gen(cmd: GenCmd) -> Out {
             emit(Event::new("act.gen").title(if ok { "system rebuilt" } else { "REBUILD FAILED" })
                 .text(format!("generation {before:?} → {after:?}")).data(json!({"ok": ok})));
             let post = health_before.map(|b| post_check(&b));
-            Ok(json!({"ok": ok, "from": before, "to": after, "health": post, "tail": tail}))
+            let boot = boot_files_after_switch();
+            Ok(json!({"ok": ok, "from": before, "to": after, "health": post, "boot_files": boot, "tail": tail}))
         }
         GenCmd::Rollback => {
             let health_before = health();
@@ -146,7 +164,8 @@ pub fn gen(cmd: GenCmd) -> Out {
             let after = crate::probe::nixos_generation();
             emit(Event::new("act.gen").title("ROLLBACK").text(format!("generation {before:?} → {after:?}")).data(json!({"ok": ok})));
             let post = post_check(&health_before);
-            Ok(json!({"ok": ok, "from": before, "to": after, "health": post, "tail": tail}))
+            let boot = boot_files_after_switch();
+            Ok(json!({"ok": ok, "from": before, "to": after, "health": post, "boot_files": boot, "tail": tail}))
         }
         GenCmd::Diff { from, to } => {
             let gens = generations();

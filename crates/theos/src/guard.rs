@@ -34,6 +34,18 @@ fn rules() -> &'static [Rule] {
               r"\bflashrom\b[^|;&]*\s-w|\bfwupdmgr\s+(update|install|downgrade)"),
             r("boot-entries", "changes the machine's UEFI boot entries or boot order (the machine is the owner's)",
               r"\befibootmgr\b[^|;&]*\s(-c|--create|-B|--delete-bootnum|-o|--bootorder|-a|--active|-A|--inactive)\b"),
+            // The ESP. On 2026-12-05 a hand-run `rm` "tidied" /boot/EFI/nixos after
+            // the move to lanzaboote; it held every kernel, and nothing booted.
+            // Reading or copying files out stays allowed; rebuilds manage /boot.
+            r("boot-files", "deletes, moves or writes boot files on /boot (every boot entry loads its kernel from there; `theos gen switch` manages them)",
+              concat!(
+                r#"\b(rm|rmdir|unlink|shred|truncate|chattr|mv|tee|install)\b[^|;&]*(^|[\s'"=])/boot([/\s'"*]|$)"#,
+                r#"|\bsed\b[^|;&]*\s-i[^|;&]*(^|[\s'"=])/boot([/\s'"*]|$)"#,
+                r#"|>\s*['"]?/boot([/\s'"]|$)"#,
+                r#"|\bfind\b[^|;&]*(^|[\s'"=])/boot([/\s'"]|$)[^|;&]*(-delete|-exec\s+(rm|mv|shred))"#,
+                r#"|\b(cp|ln)\b[^|;&]*\s['"]?/boot\S*\s*($|[|;&])"#,
+                r#"|\bbootctl\b[^|;&]*\b(install|remove|update|unlink|cleanup)\b"#,
+              )),
             r("journal","touches the TheOS journal (the humans' record of what happened)",
               r"(\brm\b|\bshred\b|\btruncate\b|\bmv\b|\bchattr\b|>)[^|;&]*/var/lib/theos/journal"),
             r("daemon", "stops or disables theosd (the humans would lose sight of the brain)",
@@ -54,7 +66,9 @@ pub fn check_tool(tool: &str, input: &Value) -> Option<Hit> {
         "Bash" => check_command(input.get("command")?.as_str()?),
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let p = input.get("file_path").or_else(|| input.get("notebook_path"))?.as_str()?;
-            if p.starts_with("/var/lib/theos/journal") {
+            if p == "/boot" || p.starts_with("/boot/") {
+                Some(Hit { rule: "boot-files", reason: "writes a boot file on /boot" })
+            } else if p.starts_with("/var/lib/theos/journal") {
                 Some(Hit { rule: "journal", reason: "edits the TheOS journal" })
             } else if p.starts_with("/dev/") {
                 Some(Hit { rule: "raw-disk-write", reason: "writes to a device file" })
@@ -89,6 +103,23 @@ mod tests {
         assert_eq!(rule("echo > /var/lib/theos/journal/x"), Some("journal"));
         assert_eq!(rule("sudo systemctl stop theosd"), Some("daemon"));
         assert_eq!(rule("sudo rm -rf / "), Some("root-wipe"));
+        // The exact commands from 2026-12-05.
+        assert_eq!(rule("sudo rm /boot/loader/entries/nixos-generation-49.conf /boot/EFI/nixos/kernel-6.18.65-*.efi /boot/EFI/nixos/initrd-6.18.65-*.efi /boot/TheOS-db.cer"), Some("boot-files"));
+        assert_eq!(rule("sudo sh -c 'rm -f /boot/EFI/nixos/kernel-6.18.65-*.efi; rmdir /boot/EFI/nixos /boot/loader/entries; ls -R /boot | head -30'"), Some("boot-files"));
+        for bad in [
+            "sudo rm -rf /boot/EFI/nixos",
+            "sudo rmdir /boot/loader/entries",
+            "sudo mv /boot/EFI/nixos /tmp/old",
+            "sudo cp x.efi /boot/EFI/Linux/",
+            "echo timeout 3 | sudo tee /boot/loader/loader.conf",
+            "sudo sh -c 'echo x > /boot/loader/loader.conf'",
+            "sudo sed -i s/a/b/ /boot/loader/loader.conf",
+            "sudo find /boot -name '*.efi' -delete",
+            "sudo bootctl remove",
+            "sudo rm \"/boot/EFI/nixos/k.efi\"",
+        ] {
+            assert_eq!(rule(bad), Some("boot-files"), "{bad}");
+        }
         assert_eq!(rule("rm -rf --no-preserve-root /"), Some("root-wipe"));
     }
 
@@ -105,6 +136,15 @@ mod tests {
             "fwupdmgr get-devices",
             "efibootmgr -v",
             "theos log -n 20",
+            "sudo ls -la /boot/EFI/nixos",
+            "sudo cp /boot/EFI/Linux/nixos-generation-54-x.efi /tmp/x.efi",
+            "sudo sbverify --cert db.pem /boot/EFI/BOOT/BOOTX64.EFI",
+            "sudo find /boot -iname '*.efi'",
+            "bootctl list",
+            "sudo /nix/var/nix/profiles/system/bin/switch-to-configuration boot",
+            "nixos-rebuild boot --flake /etc/theos#rig",
+            "rm -rf /tmp/bootstrap /home/claude/boot",
+            "theos boot-check",
         ] {
             assert_eq!(rule(ok), None, "{ok}");
         }
@@ -116,5 +156,7 @@ mod tests {
         assert!(check_tool("Write", &json!({"file_path": "/var/lib/theos/journal/a"})).is_some());
         assert!(check_tool("Write", &json!({"file_path": "/home/claude/a"})).is_none());
         assert!(check_tool("Read", &json!({"file_path": "/dev/sda"})).is_none());
+        assert!(check_tool("Write", &json!({"file_path": "/boot/loader/loader.conf"})).is_some());
+        assert!(check_tool("Edit", &json!({"file_path": "/bootstrap/x"})).is_none());
     }
 }

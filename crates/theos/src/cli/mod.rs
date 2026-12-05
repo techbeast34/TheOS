@@ -187,6 +187,11 @@ pub enum Cmd {
     },
     /// Check every TheOS component.
     Doctor,
+    /// Check that every boot entry's kernel and initrd are on the EFI partition.
+    BootCheck {
+        #[arg(long, default_value = "/boot")]
+        esp: std::path::PathBuf,
+    },
     /// Desktop health: crash / safe-mode status, and deliberate recovery.
     Desktop {
         #[command(subcommand)]
@@ -245,6 +250,7 @@ pub fn main() {
         Cmd::Hook => hook::run(),
         Cmd::Session { plan, restart } => if restart { session::restart() } else { session::run(plan) },
         Cmd::Doctor => system::doctor(),
+        Cmd::BootCheck { esp } => crate::bootfiles::check_privileged(&esp),
         Cmd::Desktop { cmd } => health::run(cmd),
         Cmd::Statusline => limits::statusline(),
         Cmd::Limits => limits::limits(),

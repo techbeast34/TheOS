@@ -196,6 +196,10 @@ pub fn doctor() -> Out {
     }
     let (ok, d) = rollback_targets(std::path::Path::new("/nix/var/nix/profiles/system"));
     check("rollback-targets", ok, d);
+    match crate::bootfiles::check_privileged(std::path::Path::new("/boot")) {
+        Ok(v) => check("boot-files", v["ok"] == true, crate::bootfiles::summary(&v)),
+        Err(e) => check("boot-files", false, format!("{e:#}")),
+    }
     let ok = checks.iter().all(|c| c["ok"] == true);
     Ok(json!({"ok": ok, "checks": checks}))
 }
