@@ -275,30 +275,40 @@ impl Session {
     fn apply(&mut self) -> Result<Vec<Slot>> {
         // Positions saved from the Displays panel win over the nix pins.
         super::displays::apply_saved();
-        let outs = outputs_left_to_right()?;
-        let slots = plan(&outs, &overrides());
-        let roles: HashMap<_, _> = slots.iter().map(|s| (s.output.clone(), s.role.clone())).collect();
-        let _ = std::fs::write(roles_file(), serde_json::to_string(&roles)?);
+        let ov = overrides();
 
-        // Re-point every connected mirror output at its source, or at a
-        // connected fallback if the source is gone. Covers both directions:
-        // the source disappearing, and it coming back (a mirrored output
-        // isn't listed in `monitors`, so check `monitors all`).
-        let real: Vec<String> = slots.iter().filter(|s| !matches!(s.role.as_str(), "mirror" | "memory")).map(|s| s.output.clone()).collect();
-        let connected: Vec<String> = hypr(&["monitors", "all"]).ok().and_then(|m| m.as_array().cloned()).unwrap_or_default()
-            .iter().filter_map(|m| m["name"].as_str().map(String::from)).collect();
-        if let Some(mcfg) = mirrors().as_object() {
-            for (out, cfg) in mcfg.iter().filter(|(o, _)| connected.contains(o)) {
-                let rule = if roles.get(out).map(String::as_str) == Some("memory") {
-                    Some(memory_rule(out, cfg))
-                } else {
-                    mirror_rule(out, cfg, &real)
-                };
-                if let Some(rule) = rule {
-                    let _ = super::run_cmd("hyprctl", &["keyword", "monitor", &rule]);
-                }
+        // Capture outputs first. Re-point each connected one at its source
+        // (or a connected fallback if the source is gone), or make it its own
+        // screen for the MEMORY page. This has to come before planning: a
+        // mirrored output isn't listed in `monitors` (only `monitors all`),
+        // so the plan can't see a capture output until it stops mirroring.
+        let all: Vec<Value> = hypr(&["monitors", "all"]).ok().and_then(|m| m.as_array().cloned()).unwrap_or_default();
+        let mcfg = configured_mirrors();
+        let mut real_all: Vec<&Value> = all.iter()
+            .filter(|m| m["name"].as_str().is_some_and(|n| !mcfg.contains_key(n)) && m["disabled"].as_bool() != Some(true))
+            .collect();
+        real_all.sort_by_key(|m| (m["x"].as_i64().unwrap_or(0), m["y"].as_i64().unwrap_or(0)));
+        let real: Vec<String> = real_all.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect();
+        let mut capture_changed = false;
+        for m in all.iter() {
+            let Some(out) = m["name"].as_str() else { continue };
+            let Some(cfg) = mcfg.get(out) else { continue };
+            let memory = ov.get(out).map(String::as_str) == Some("memory");
+            let mirroring = !matches!(m["mirrorOf"].as_str(), None | Some("none") | Some(""));
+            capture_changed |= memory == mirroring;
+            let rule = if memory { Some(memory_rule(out, cfg)) } else { mirror_rule(out, cfg, &real) };
+            if let Some(rule) = rule {
+                let _ = super::run_cmd("hyprctl", &["keyword", "monitor", &rule]);
             }
         }
+        if capture_changed {
+            std::thread::sleep(Duration::from_millis(800)); // let the output come up / go away
+        }
+
+        let outs = outputs_left_to_right()?;
+        let slots = plan(&outs, &ov);
+        let roles: HashMap<_, _> = slots.iter().map(|s| (s.output.clone(), s.role.clone())).collect();
+        let _ = std::fs::write(roles_file(), serde_json::to_string(&roles)?);
 
         // The MEMORY workspace only persists while a capture output shows it.
         if !slots.iter().any(|s| s.role == "memory") {
