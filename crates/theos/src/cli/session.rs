@@ -12,6 +12,11 @@
 //! An output overridden to `mirror` (e.g. a capture card; Hyprland's config
 //! does the actual mirroring, see `theos.mirrors`) is left out of the count
 //! and gets no cockpit, so it can't steal MIND from a real monitor.
+//!
+//! A capture output can instead show the MEMORY page (a live physical RAM
+//! map), chosen in the Displays panel: it then becomes its own screen, placed
+//! far from the others so the mouse can't wander onto it, still outside the
+//! count, with the page fullscreen on workspace `MEMORY_WS`.
 
 use super::desktop::{dispatch, hypr};
 use super::Out;
@@ -29,6 +34,24 @@ pub struct Slot {
     pub output: String,
     pub role: String,
     pub workspace: u32,
+}
+
+/// Workspace of a capture output showing the MEMORY page.
+pub const MEMORY_WS: u32 = 9;
+/// Where such an output sits: not touching any real monitor (the mouse only
+/// crosses shared edges), so nothing can be dragged or wander onto it.
+const FAR_X: i64 = 20000;
+
+/// What each capture output shows ("mirror" unless the panel chose "memory").
+pub fn capture_shows() -> HashMap<String, String> {
+    let v: HashMap<String, String> = std::fs::read_to_string(crate::paths::capture_file())
+        .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    v.into_iter().filter(|(_, s)| s == "memory").collect()
+}
+
+/// Outputs configured as capture outputs (`theos.mirrors`), with their config.
+pub fn configured_mirrors() -> serde_json::Map<String, Value> {
+    mirrors().as_object().cloned().unwrap_or_default()
 }
 
 /// Default roles for n monitors (ordered left→right).
@@ -54,7 +77,7 @@ pub fn default_roles(n: usize) -> Vec<&'static str> {
 /// on the left of two screens moves MIND·HANDS to the right one, and never
 /// leaves two screens with the same role.
 pub fn plan(outputs: &[String], overrides: &HashMap<String, String>) -> Vec<Slot> {
-    let is_mirror = |o: &String| overrides.get(o).is_some_and(|r| r == "mirror");
+    let is_mirror = |o: &String| overrides.get(o).is_some_and(|r| r == "mirror" || r == "memory");
     let real: Vec<&String> = outputs.iter().filter(|o| !is_mirror(o)).collect();
     let mut left: Vec<&str> = default_roles(real.len());
     let mut pinned: HashMap<&String, String> = HashMap::new();
@@ -82,7 +105,10 @@ pub fn plan(outputs: &[String], overrides: &HashMap<String, String>) -> Vec<Slot
             };
             Slot { output: o.clone(), role, workspace }
         })
-        .chain(outputs.iter().filter(|o| is_mirror(o)).map(|o| Slot { output: o.clone(), role: "mirror".into(), workspace: 0 }))
+        .chain(outputs.iter().filter(|o| is_mirror(o)).map(|o| {
+            let memory = overrides.get(o).is_some_and(|r| r == "memory");
+            Slot { output: o.clone(), role: if memory { "memory" } else { "mirror" }.into(), workspace: if memory { MEMORY_WS } else { 0 } }
+        }))
         .collect()
 }
 
@@ -106,6 +132,12 @@ fn overrides() -> HashMap<String, String> {
             o.insert(out, role);
         }
     }
+    // A capture output set to show the MEMORY page.
+    for (out, show) in capture_shows() {
+        if o.get(&out).map(String::as_str) == Some("mirror") {
+            o.insert(out, show);
+        }
+    }
     o
 }
 
@@ -125,6 +157,12 @@ pub fn mirror_rule(output: &str, cfg: &Value, real: &[String]) -> Option<String>
     let source = want.filter(|s| real.iter().any(|r| r == s)).or_else(|| real.first().map(String::as_str))?;
     let mode = cfg["mode"].as_str().unwrap_or("preferred");
     Some(format!("{output},{mode},auto,1,mirror,{source}"))
+}
+
+/// Hyprland monitor rule for a capture output showing the MEMORY page: its
+/// own screen at `FAR_X`, out of the mouse's reach.
+pub fn memory_rule(output: &str, cfg: &Value) -> String {
+    format!("{output},{},{FAR_X}x0,1", cfg["mode"].as_str().unwrap_or("preferred"))
 }
 
 fn mirrors() -> Value {
@@ -246,15 +284,25 @@ impl Session {
         // connected fallback if the source is gone. Covers both directions:
         // the source disappearing, and it coming back (a mirrored output
         // isn't listed in `monitors`, so check `monitors all`).
-        let real: Vec<String> = slots.iter().filter(|s| s.role != "mirror").map(|s| s.output.clone()).collect();
+        let real: Vec<String> = slots.iter().filter(|s| !matches!(s.role.as_str(), "mirror" | "memory")).map(|s| s.output.clone()).collect();
         let connected: Vec<String> = hypr(&["monitors", "all"]).ok().and_then(|m| m.as_array().cloned()).unwrap_or_default()
             .iter().filter_map(|m| m["name"].as_str().map(String::from)).collect();
         if let Some(mcfg) = mirrors().as_object() {
             for (out, cfg) in mcfg.iter().filter(|(o, _)| connected.contains(o)) {
-                if let Some(rule) = mirror_rule(out, cfg, &real) {
+                let rule = if roles.get(out).map(String::as_str) == Some("memory") {
+                    Some(memory_rule(out, cfg))
+                } else {
+                    mirror_rule(out, cfg, &real)
+                };
+                if let Some(rule) = rule {
                     let _ = super::run_cmd("hyprctl", &["keyword", "monitor", &rule]);
                 }
             }
+        }
+
+        // The MEMORY workspace only persists while a capture output shows it.
+        if !slots.iter().any(|s| s.role == "memory") {
+            let _ = super::run_cmd("hyprctl", &["keyword", "workspace", &format!("{MEMORY_WS}, persistent:false")]);
         }
 
         // Bind workspaces to monitors.
@@ -509,5 +557,20 @@ mod tests {
         let o = HashMap::from([("HDMI-A-2".to_string(), "mirror".to_string())]);
         let r: Vec<_> = plan(&outs, &o).into_iter().map(|s| (s.output, s.role)).collect();
         assert_eq!(r, vec![("DP-4".into(), "mindhands".into()), ("DP-5".into(), "desk".into()), ("HDMI-A-2".into(), "mirror".into())]);
+    }
+
+    #[test]
+    fn capture_output_can_show_memory() {
+        // Placed far to the right (as memory_rule does): still no role from the count.
+        let outs: Vec<String> = ["DP-5", "DP-4", "HDMI-A-2"].map(String::from).to_vec();
+        let o = HashMap::from([("HDMI-A-2".to_string(), "memory".to_string())]);
+        let r: Vec<_> = plan(&outs, &o).into_iter().map(|s| (s.output, s.role, s.workspace)).collect();
+        assert_eq!(r, vec![
+            ("DP-5".into(), "mindhands".into(), 1),
+            ("DP-4".into(), "desk".into(), 3),
+            ("HDMI-A-2".into(), "memory".into(), MEMORY_WS),
+        ]);
+        let cfg = json!({"source": "DP-4", "mode": "1920x1080@60"});
+        assert_eq!(memory_rule("HDMI-A-2", &cfg), "HDMI-A-2,1920x1080@60,20000x0,1");
     }
 }

@@ -160,10 +160,12 @@ fn handle_client(hub: &Hub, text: &str) {
             // The Displays panel. `theos session` does the work (it has
             // Hyprland's environment) and answers with sys.displays.
             let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("");
-            if ["query", "apply", "keep", "revert", "identify"].contains(&op) {
+            if ["query", "apply", "keep", "revert", "identify", "capture"].contains(&op) {
                 let obj = |k: &str| v.get(k).filter(|l| l.is_object()).cloned().unwrap_or(Value::Null);
+                // Short names only (an output like "HDMI-A-2", a choice like "memory").
+                let word = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| s.len() <= 32).map(String::from);
                 hub.emit(crate::Event::new("human.displays").title("Displays").text(op)
-                    .data(json!({"op": op, "layout": obj("layout"), "roles": obj("roles")})));
+                    .data(json!({"op": op, "layout": obj("layout"), "roles": obj("roles"), "output": word("output"), "show": word("show")})));
             }
         }
         Some("presence") => {
