@@ -19,7 +19,7 @@
     pagetables: ["Page tables", "the maps from programs' addresses to these cells", "--s-violet"],
     hugepages: ["Huge pages", "large reserved blocks (e.g. a virtual machine's RAM)", "--s-magenta"],
     reserved: ["Firmware", "set aside by the BIOS/UEFI", "--text-dim"],
-    free: ["Free", "unused right now", "--surface-2"],
+    free: ["Free", "unused right now", "--mm-free"],
     hole: ["Not RAM", "address range used by devices (PCI), not memory", null],
   };
 

@@ -11,6 +11,7 @@
   --text-primary: #ececec;
   --text-secondary: #9c9c9c;
   --text-dim: #6b6f75;
+  --mm-free: #2a2f36; /* MEMORY page: free RAM, a step above the panel */
 
   /* categorical (dark steps) */
   --s-blue: #338ced;

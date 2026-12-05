@@ -144,15 +144,30 @@ pub fn top_processes(proc_root: &std::path::Path, n: usize) -> Vec<Value> {
         if rss == 0 {
             continue; // kernel threads
         }
-        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default().trim().to_string();
-        let comm = comm.strip_prefix('.').and_then(|c| c.strip_suffix("-wrapped")).unwrap_or(&comm).to_string();
-        let ent = by.entry(comm).or_default();
+        let ent = by.entry(display_name(&e.path())).or_default();
         ent.0 += rss;
         ent.1 += 1;
     }
     let mut v: Vec<(String, (u64, u32))> = by.into_iter().collect();
     v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
     v.into_iter().take(n).map(|(name, (pages, count))| json!({"name": name, "rss_mb": pages * 4 / 1024, "procs": count})).collect()
+}
+
+/// A process's name for people: the program file from argv[0] (`comm` is
+/// cut at 15 characters), without Nix's wrapper decoration
+/// (".Hyprland-wrapped" → "Hyprland").
+pub fn display_name(proc_dir: &std::path::Path) -> String {
+    let argv0 = std::fs::read(proc_dir.join("cmdline")).ok()
+        .and_then(|c| c.split(|b| *b == 0).next().map(|a| String::from_utf8_lossy(a).into_owned()))
+        .unwrap_or_default();
+    let base = argv0.rsplit('/').next().unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
+    let name = if base.is_empty() {
+        std::fs::read_to_string(proc_dir.join("comm")).unwrap_or_default().trim().to_string()
+    } else {
+        base
+    };
+    let unwrapped = name.strip_prefix('.').and_then(|n| n.strip_suffix("-wrapped")).unwrap_or(&name);
+    unwrapped.to_string()
 }
 
 static CACHE: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
@@ -209,11 +224,17 @@ mod tests {
     #[test]
     fn groups_processes() {
         let d = tempfile::tempdir().unwrap();
-        for (pid, comm, rss) in [("1", "a", 256), ("2", "a", 256), ("3", ".claude-wrapped", 1024), ("4", "kthread", 0)] {
+        for (pid, comm, argv0, rss) in [
+            ("1", "a", "/usr/bin/a", 256),
+            ("2", "a", "a", 256),
+            ("3", ".claude-wrappe", "/nix/store/x/bin/.claude-wrapped", 1024),
+            ("4", "kthread", "", 0),
+        ] {
             let p = d.path().join(pid);
             std::fs::create_dir(&p).unwrap();
             std::fs::write(p.join("statm"), format!("9999 {rss} 0 0 0 0 0")).unwrap();
             std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(p.join("cmdline"), format!("{argv0}\0--flag\0")).unwrap();
         }
         let t = top_processes(d.path(), 10);
         assert_eq!(t[0]["name"], "claude");
