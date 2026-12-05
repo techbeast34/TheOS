@@ -160,7 +160,9 @@ pub fn display_name(proc_dir: &std::path::Path) -> String {
     let argv0 = std::fs::read(proc_dir.join("cmdline")).ok()
         .and_then(|c| c.split(|b| *b == 0).next().map(|a| String::from_utf8_lossy(a).into_owned()))
         .unwrap_or_default();
-    let base = argv0.rsplit('/').next().unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
+    // Some programs (Chromium) rewrite their command line into one
+    // space-separated string: take the first word, then its file name.
+    let base = argv0.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
     let name = if base.is_empty() {
         std::fs::read_to_string(proc_dir.join("comm")).unwrap_or_default().trim().to_string()
     } else {
@@ -229,6 +231,7 @@ mod tests {
             ("2", "a", "a", 256),
             ("3", ".claude-wrappe", "/nix/store/x/bin/.claude-wrapped", 1024),
             ("4", "kthread", "", 0),
+            ("5", "chromium", "/nix/store/y/chromium --type=renderer --user-data-dir=/run/user/1000/theos-cockpit-mind", 128),
         ] {
             let p = d.path().join(pid);
             std::fs::create_dir(&p).unwrap();
@@ -241,6 +244,7 @@ mod tests {
         assert_eq!(t[0]["rss_mb"], 4);
         assert_eq!(t[1]["name"], "a");
         assert_eq!(t[1]["procs"], 2);
-        assert_eq!(t.len(), 2);
+        assert_eq!(t[2]["name"], "chromium");
+        assert_eq!(t.len(), 3);
     }
 }
