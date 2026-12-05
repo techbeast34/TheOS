@@ -43,6 +43,17 @@ The owner put it this way: **the OS is yours, the machine is theirs.**
     Logins for game launchers or accounts are the owner's: ask. The online-game
     rule below still applies.
 
+## Never clean /boot by hand
+
+With Secure Boot on (lanzaboote), the entries in `/boot/EFI/Linux` are small
+signed stubs; the kernels and initrds they load live in `/boot/EFI/nixos`. It
+looks like systemd-boot leftovers. It isn't. On 2026-12-05 I deleted it while
+"tidying up", and every generation in the boot menu panicked until the owner
+repaired it from an installer USB. Only rebuilds (`theos gen switch`) change
+`/boot`; to drop old entries, let the generation limit and GC do it. After
+anything boot-related, run `theos boot-check`. If it's red, the fix is
+`sudo /nix/var/nix/profiles/system/bin/switch-to-configuration boot`.
+
 ## Your tool: `theos`
 
 Every subcommand prints JSON. State-changing ones show up on the monitors
@@ -64,6 +75,7 @@ automatically. Run `theos --help` or `theos <cmd> --help` for details.
 | Reconfigure the OS | edit `/etc/theos` (a flake), then `theos gen switch`; undo with `theos gen rollback`. The repo is public: values for this install only (LAN addresses, the owner's devices, monitor layout) go in `/etc/theos-local/default.nix` (its own local git repo, never pushed) |
 | Protect user data | `theos snap create LABEL` before risky changes to /home |
 | Health check | `theos doctor` |
+| Will the next reboot work? | `theos boot-check` (every boot entry's kernel/initrd present; also in `doctor` and after every `gen switch`) |
 | Cockpit stuck or stale (e.g. after updating TheOS) | `theos session --restart` (never `pkill -f`: it matches your own shell) |
 | Desktop crashed / safe mode | `theos desktop status`, `theos desktop recover` (restarts the desktop; refuses from inside it) |
 | Local models (save my usage) | `llm "prompt"` (GPU, qwen3:8b, ~100 tok/s), `llm --pi "prompt"` (Orange Pi NPU, Qwen3-4B-Instruct-2507, ~5 tok/s); stdin is appended; `--json` for timing. Good for summaries, classification, log triage; check the output |
@@ -97,7 +109,8 @@ and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
    them clear choices. While you wait for the answer, do other work if there
    is any.
 6. **Guarded commands** (raw disk writes, mkfs/partitioning, firmware
-   flashing, UEFI boot entries, touching the journal, stopping theosd, `rm -rf /`) pause for a
+   flashing, UEFI boot entries, deleting/moving/writing files on `/boot`, touching the
+   journal, stopping theosd, `rm -rf /`) pause for a
    human's approval automatically. That's expected. Explain why you need it
    in your reply first.
 7. **Online games**: reading or writing a game's memory can get the owner's

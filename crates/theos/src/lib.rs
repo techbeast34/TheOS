@@ -5,6 +5,7 @@
 //! machine with) and `theosd` (the root daemon that journals and displays
 //! everything).
 
+pub mod bootfiles;
 pub mod cli;
 pub mod client;
 pub mod daemon;
