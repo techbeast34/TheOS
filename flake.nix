@@ -9,8 +9,11 @@
   # has 2.1.223), and nothing else on this system needs to move off stable
   # just to get a newer client.
   inputs.nixpkgs-unstable.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+  # Secure Boot (signed boot chain). Off unless theos.secureBoot.enable.
+  inputs.lanzaboote.url = "github:nix-community/lanzaboote/v1.2.0";
+  inputs.lanzaboote.inputs.nixpkgs.follows = "nixpkgs";
 
-  outputs = { self, nixpkgs, nixpkgs-unstable }:
+  outputs = { self, nixpkgs, nixpkgs-unstable, lanzaboote }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs {
@@ -41,7 +44,7 @@
       };
 
       nixosModules.theos = {
-        imports = [ ./nix/modules/theos ];
+        imports = [ ./nix/modules/theos lanzaboote.nixosModules.lanzaboote ];
         nixpkgs.overlays = [ self.overlays.default ];
       };
 
