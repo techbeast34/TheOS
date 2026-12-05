@@ -88,6 +88,8 @@ pub fn resume_arm(session_id: &str) -> Out {
 /// `auto`: resume without the dialog. `after_pid`: hand off now: once that
 /// process (the Claude currently running this session elsewhere) exits,
 /// start the resume service and open a cockpit terminal attached to it.
+/// `waitpid` (util-linux, pidfd) blocks without polling: an earlier
+/// `kill -0`/`sleep 1` loop put an exec a second on the kernel feed.
 pub fn resume_arm_with(session_id: &str, auto: bool, after_pid: Option<i32>) -> Out {
     let id = session_id.trim();
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -101,7 +103,7 @@ pub fn resume_arm_with(session_id: &str, auto: bool, after_pid: Option<i32>) -> 
     if let Some(pid) = after_pid {
         let theos = std::env::current_exe()?.display().to_string();
         let script = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 1; done; \
+            "waitpid {pid} 2>/dev/null; \
              systemctl --user start theos-resume-prompt.service; \
              {theos} win launch -w 1 foot --app-id=theos-resume -- sh -c \
                'until tmux -L resume has-session -t resume 2>/dev/null; do sleep 1; done; exec tmux -L resume attach -t resume'"
