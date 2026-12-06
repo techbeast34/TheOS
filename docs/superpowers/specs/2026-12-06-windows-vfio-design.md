@@ -1,6 +1,6 @@
 # Windows VM with full passthrough: design
 
-Status: draft, waiting on owner approval (2026-12-06)
+Status: approved by the owner (2026-12-06)
 
 ## Intent
 
@@ -89,8 +89,8 @@ A NixOS specialisation `windows-vm` adds a boot menu entry. In that entry:
 
 - vfio-pci claims 01:00.0, 01:00.1 and 02:00.0 at boot (ids from `/etc/theos-local`), and
   the nvidia modules don't load;
-- the host desktop runs headless on the iGPU (amdgpu render node), or the cockpit runs
-  without a compositor (see 5);
+- the host desktop (Hyprland) runs on the iGPU: headless when no monitor is on a motherboard
+  port, and showing the cockpit when one is plugged in (hotplug);
 - `theos-vm-windows.service` starts the VM.
 
 Why boot time rather than hot switching: the reset bug makes handing the card back to Linux
@@ -261,9 +261,10 @@ touching any online game.
 
 - Decided: approach A; full GG read/write including firmware; Claude may drive the VM; 24 GB
   RAM; TPM passthrough; stealth (12-06).
-- **Open: cockpit location in VM mode.**
-  - Default: inside the Bridge only.
-  - Alternative: move one monitor cable to a motherboard port so the cockpit stays on Linux.
+- **Cockpit location in VM mode: both (owner, 12-06).**
+  - The Bridge always carries the cockpit.
+  - When a monitor is connected to an iGPU (motherboard) port, Hyprland on the iGPU shows the
+    cockpit there too, for debugging. It follows hotplug: no monitor means headless.
 - **Recommended before the first VM boot:** the owner makes a Windows restore point or a disk
   image. A passed-through disk has no snapshot.
 - **Known side effects:** the VM's NIC is a new adapter to Windows.
