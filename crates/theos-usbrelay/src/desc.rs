@@ -30,7 +30,9 @@ impl DescStore {
 
     /// Merge what sysfs gave (fresh wins per endpoint, persisted) with the cache
     /// and persisted files for the HID endpoints sysfs could not read. Returns the
-    /// boot-keyboard endpoints that still have no descriptor (empty = ready).
+    /// HID endpoints (every class-03 interface, not just boot keyboards: an NKRO
+    /// keyboard collection can live on a protocol-0 interface) that still have no
+    /// descriptor (empty = ready).
     pub fn complete(&mut self, dev: &mut UsbDev) -> Vec<u8> {
         let key = (dev.vid, dev.pid);
         let mut persist = Vec::new();
@@ -57,7 +59,7 @@ impl DescStore {
                 dev.hid_descs.insert(ep, d.clone());
             }
         }
-        dev.kbd_eps.iter().filter(|e| !dev.hid_descs.contains_key(e)).copied().collect()
+        dev.hid_eps.iter().filter(|e| !dev.hid_descs.contains_key(e)).copied().collect()
     }
 }
 
@@ -83,6 +85,18 @@ mod tests {
         let mut s = DescStore::new(t.path().to_path_buf());
         let mut d = dev(&[], &[0x81], &[0x81]);
         assert_eq!(s.complete(&mut d), vec![0x81]);
+    }
+
+    #[test]
+    fn non_boot_hid_endpoint_without_descriptor_is_not_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let mut s = DescStore::new(t.path().to_path_buf());
+        // 0x81 (boot keyboard) is readable, 0x83 (class 03 / protocol 00, NKRO) is not yet.
+        let mut d = dev(&[(0x81, b"A")], &[0x81, 0x83], &[0x81]);
+        assert_eq!(s.complete(&mut d), vec![0x83]);
+        // once usbhid creates it, ready
+        let mut d = dev(&[(0x81, b"A"), (0x83, b"N")], &[0x81, 0x83], &[0x81]);
+        assert!(s.complete(&mut d).is_empty());
     }
 
     #[test]

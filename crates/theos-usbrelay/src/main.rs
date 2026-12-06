@@ -181,11 +181,16 @@ async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: B
 
 fn spawn_usbredirect(bin: &str, dev: &UsbDev, port: u16) -> Result<Child> {
     let mut cmd = Command::new(bin);
+    let parent = unsafe { libc::getpid() };
     // Never outlive a crashed daemon: an orphaned usbredirect would keep the device claimed.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            // The parent may have died between fork and prctl: then PDEATHSIG never fires.
+            if libc::getppid() != parent {
+                libc::_exit(1);
             }
             Ok(())
         });
@@ -219,6 +224,39 @@ mod tests {
         assert!(c.cmd.is_none());
         assert_eq!(c.listen.unwrap().to_str(), Some("/run/theos/usbrelay/kbd.sock"));
         assert_eq!(c.state_dir.to_str(), Some("/tmp/s"));
+    }
+
+    fn put(p: &std::path::Path, s: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_fails_closed_when_hid_descriptor_never_appears() {
+        let t = tempfile::tempdir().unwrap();
+        let dev = t.path().join("bus/usb/devices/1-2");
+        for (f, v) in [("busnum", "1"), ("devnum", "7"), ("idVendor", "1038"), ("idProduct", "1610")] {
+            put(&dev.join(f), v);
+        }
+        let i = t.path().join("bus/usb/devices/1-2:1.2");
+        put(&i.join("bInterfaceClass"), "03");
+        put(&i.join("bInterfaceProtocol"), "00");
+        put(&i.join("ep_83/type"), "Interrupt");
+        put(&i.join("ep_83/bEndpointAddress"), "83");
+        let sysfs = t.path().to_str().unwrap();
+        let state = t.path().join("state");
+        let cli = Cli::try_parse_from(["theos-usbrelay", "--port", "1-2", "--sysfs", sysfs, "--state-dir", state.to_str().unwrap()]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hooks = BusHooks::with_sender(tx, "kbd");
+        let mut store = DescStore::new(state);
+        let mut last = None;
+        let start = tokio::time::Instant::now();
+        let r = acquire(&cli, &mut store, &hooks, &mut last).await;
+        assert_eq!(r.unwrap_err(), ((0x1038, 0x1610), vec![0x83]));
+        assert!(start.elapsed() >= DESC_TIMEOUT);
+        // acquire never starts usbredirect (session() does, only after Ok); and no attach event.
+        assert!(rx.try_recv().is_err());
+        assert!(last.is_none());
     }
 
     #[test]
