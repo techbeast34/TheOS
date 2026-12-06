@@ -224,6 +224,20 @@ drivers as the human's keyboard and mouse**. There is no synthetic or QEMU input
 - **Install:** virtio-win drivers (net, serial) and the signed Bridge installer. These are
   changes to the owner's Windows, and the owner requested them.
 
+### 5b. Bridge input is untrusted unless a human's hands are on the real devices (Claude, 12-06)
+
+Malware in the guest can read the Bridge key. These Bridge actions are therefore accepted only
+if the relay saw **real** keyboard or mouse input (from `usbrelay:*` sources, at the USB level,
+which software in the guest can't fake) within the last 2 s:
+
+- terminal keystrokes;
+- answering asks;
+- presence;
+- resume.
+
+Pause is always accepted, because that is the safe direction. Anything refused is logged on
+the bus (`sys.warn`, "Bridge input without human hands").
+
 ### 6. Safety checks before every VM start
 
 - Refuse if the NVMe is mounted on the host.
