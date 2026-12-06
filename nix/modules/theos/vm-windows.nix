@@ -1,0 +1,321 @@
+# Run the owner's real Windows install (on its own NVMe) as a passthrough VM.
+#
+# Everything lives in the `windows-vm` boot specialisation: the normal boot
+# entry is unchanged (NVIDIA driver loaded, Bluetooth on, NetworkManager owns
+# the LAN). The specialisation gives the RTX card, the NVMe and friends to
+# vfio-pci, runs Hyprland on the iGPU and starts QEMU at boot.
+#
+# This module is hardware-agnostic: the options have no defaults that describe
+# any one machine. The values for this install live in
+# /etc/theos-local/vm-windows.nix (see local.nix).
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.theos.vm.windows;
+  theos = config.theos.package;
+  t = lib.types;
+
+  sockDir = "/run/theos/usbrelay";
+  vmDir = "/var/lib/theos/vm";
+  hugeDir = "/dev/hugepages1G";
+  bridge = "br0";
+  bridgePort = 7443; # the Bridge listener (Task 10): the only host port the VM may reach
+
+  ovmf = pkgs.callPackage ../../pkgs/ovmf-stealth.nix { vendor = cfg.firmwareVendor; };
+  qemu = pkgs.qemu_kvm;
+
+  usbList = lib.mapAttrsToList (name: port: { inherit name port; }) cfg.usb;
+
+  vmConfig = {
+    gpu = map (g: {
+      addr = g.addr;
+      sub_vendor = g.subVendor;
+      sub_device = g.subDevice;
+    }) cfg.gpu;
+    nvme = cfg.nvme;
+    mem_gib = cfg.memGiB;
+    vcpus = cfg.vcpus;
+    usb = map (u: { name = u.name; sock = "${sockDir}/${u.name}.sock"; }) usbList;
+    wifi = cfg.wifi;
+    bt_port = if cfg.btPort == null then null else [ cfg.btPort.bus cfg.btPort.port ];
+    nic_mac = cfg.nicMac;
+    tap = cfg.tap;
+    ovmf_code = "${ovmf.fd}/FV/OVMF_CODE.fd";
+    ovmf_vars = "${vmDir}/OVMF_VARS.fd";
+    stealth = cfg.stealth;
+  };
+  vmConfigJson = pkgs.writeText "vm-windows.json" (builtins.toJSON vmConfig);
+
+  # Fails the build when the generated JSON is not what `theos vm` parses.
+  configCheck = pkgs.runCommand "vm-windows-config-check" { } ''
+    ${theos}/bin/theos vm check-config --config ${vmConfigJson} > $out
+  '';
+
+  # Pins each vCPU thread to its host CPU (best effort: logged, never fatal).
+  pinScript = pkgs.writeText "theos-vm-pin.py" ''
+    import json, os, socket, subprocess, sys, time
+    cpus = [int(c) for c in sys.argv[1].split(",")]
+    sock_path = sys.argv[2]
+    def log(m): print("theos-vm-pin:", m, flush=True)
+    s = None
+    for _ in range(120):
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(sock_path)
+            break
+        except OSError:
+            s = None
+            time.sleep(0.5)
+    if s is None:
+        log("QMP socket never appeared; vCPUs not pinned"); sys.exit(0)
+    f = s.makefile("rw")
+    def cmd(c):
+        f.write(json.dumps({"execute": c}) + "\n"); f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if "return" in r or "error" in r:
+                return r
+    f.readline()  # greeting
+    cmd("qmp_capabilities")
+    threads = None
+    for _ in range(60):
+        r = cmd("query-cpus-fast").get("return", [])
+        if len(r) >= len(cpus):
+            threads = sorted(r, key=lambda c: c["cpu-index"]); break
+        time.sleep(0.5)
+    if threads is None:
+        log("QMP did not list the vCPUs; not pinned"); sys.exit(0)
+    for c, host in zip(threads, cpus):
+        p = subprocess.run(["taskset", "-pc", str(host), str(c["thread-id"])], capture_output=True, text=True)
+        log("vcpu %d (tid %d) -> cpu %d: %s" % (c["cpu-index"], c["thread-id"], host, "ok" if p.returncode == 0 else p.stderr.strip()))
+  '';
+
+  # Reads the argv from `theos vm args` and becomes QEMU.
+  runner = pkgs.writeShellScript "theos-vm-windows-run" ''
+    set -euo pipefail
+    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.jq pkgs.util-linux pkgs.python3 ]}:$PATH
+    # The guest's UEFI variables persist in ${vmDir}; first start copies the
+    # template that already has the Microsoft keys enrolled.
+    if [ ! -e ${vmDir}/OVMF_VARS.fd ]; then
+      install -m 0644 ${ovmf.fd}/FV/OVMF_VARS.ms.fd ${vmDir}/OVMF_VARS.fd
+    fi
+    # The tap must be on the bridge before the guest's NIC comes up.
+    for _ in $(seq 60); do
+      [ -e /sys/class/net/${cfg.tap}/master ] && break
+      sleep 1
+    done
+    [ -e /sys/class/net/${cfg.tap}/master ] || { echo "${cfg.tap} is not attached to ${bridge}" >&2; exit 1; }
+    mapfile -t argv < <(${theos}/bin/theos vm args | jq -r '.argv[]')
+    [ "''${#argv[@]}" -gt 0 ] || { echo "theos vm args gave no argv" >&2; exit 1; }
+    ${pkgs.python3}/bin/python3 ${pinScript} ${lib.concatMapStringsSep "," toString cfg.vcpus} /run/theos/vm/qmp.sock &
+    exec ${qemu}/bin/qemu-system-x86_64 "''${argv[@]}"
+  '';
+
+  relayUnit = u: lib.nameValuePair "theos-usbrelay@${u.name}" {
+    description = "USB relay for the Windows VM: ${u.name} (port ${u.port})";
+    wantedBy = [ "multi-user.target" ];
+    environment.THEOS_USBREDIRECT = "${pkgs.usbredir}/bin/usbredirect";
+    serviceConfig = {
+      ExecStart = lib.concatStringsSep " " [
+        "${theos}/bin/theos-usbrelay"
+        "--port ${lib.escapeShellArg u.port}"
+        "--listen ${sockDir}/${u.name}.sock"
+        "--control ${sockDir}/${u.name}.ctl"
+        "--control-group theos-vm"
+      ];
+      ExecStopPost = "${theos}/bin/theos-usbrelay release --port ${lib.escapeShellArg u.port}";
+      Restart = "always";
+      RestartSec = 2;
+      StateDirectory = "theos/usbrelay";
+      RuntimeDirectory = "theos/usbrelay";
+      RuntimeDirectoryMode = "0755";
+      RuntimeDirectoryPreserve = "yes";
+      KillMode = "control-group";
+    };
+  };
+
+  bridgeRules = pkgs.writeText "theos-vm-bridge.nft" ''
+    table bridge theos_vm
+    delete table bridge theos_vm
+    table bridge theos_vm {
+      # Frames from the VM that are for the host itself (the host's address on
+      # ${bridge}): ARP and neighbour discovery so it can be found, and the
+      # Bridge port. Traffic the bridge forwards to the LAN is not in this hook.
+      chain input {
+        type filter hook input priority filter; policy accept;
+        iifname != "${cfg.tap}" accept
+        ether type arp accept
+        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
+        ip protocol tcp tcp dport ${toString bridgePort} accept
+        ip6 nexthdr tcp tcp dport ${toString bridgePort} accept
+        drop
+      }
+    }
+  '';
+in
+{
+  options.theos.vm.windows = {
+    enable = lib.mkEnableOption "the Windows passthrough VM (the `windows-vm` boot specialisation)";
+
+    stealth = lib.mkOption {
+      type = t.bool;
+      default = true;
+      description = "Present the host's own firmware identity to the guest (see `theos vm args`).";
+    };
+
+    memGiB = lib.mkOption { type = t.ints.positive; default = 24; description = "Guest RAM, in 1 GiB hugepages."; };
+
+    vcpus = lib.mkOption {
+      type = t.listOf t.int;
+      description = "Host CPUs (logical) the guest's vCPUs are pinned to, in vCPU order.";
+    };
+
+    gpu = lib.mkOption {
+      type = t.listOf (t.submodule { options = {
+        addr = lib.mkOption { type = t.str; description = "PCI address, e.g. 0000:01:00.0."; };
+        ids = lib.mkOption { type = t.str; description = "vendor:device id handed to vfio-pci at boot."; };
+        subVendor = lib.mkOption { type = t.nullOr t.str; default = null; description = "Subsystem vendor to present (VGA function only)."; };
+        subDevice = lib.mkOption { type = t.nullOr t.str; default = null; description = "Subsystem device to present (VGA function only)."; };
+      }; });
+      description = "GPU functions to pass through; the first is the VGA function, the rest (audio) share its slot.";
+    };
+
+    nvme = lib.mkOption { type = t.str; description = "PCI address of the NVMe holding the Windows install."; };
+    wifi = lib.mkOption { type = t.nullOr t.str; default = null; description = "PCI address of a Wi-Fi card to pass through."; };
+    wifiIf = lib.mkOption { type = t.nullOr t.str; default = null; description = "The host's name for that Wi-Fi interface; NetworkManager ignores it."; };
+
+    btPort = lib.mkOption {
+      type = t.nullOr (t.submodule { options = {
+        bus = lib.mkOption { type = t.int; };
+        port = lib.mkOption { type = t.str; };
+      }; });
+      default = null;
+      description = "USB bus and port path of the Bluetooth adapter to pass through.";
+    };
+
+    usb = lib.mkOption {
+      type = t.attrsOf t.str;
+      default = { };
+      example = { keyboard = "1-10"; };
+      description = "USB devices relayed into the guest: name -> sysfs port path. One `theos-usbrelay@<name>` unit each.";
+    };
+
+    nicMac = lib.mkOption { type = t.str; description = "MAC address of the guest's NIC."; };
+    tap = lib.mkOption { type = t.str; default = "tapvm0"; description = "Name of the guest's tap device."; };
+    lanIf = lib.mkOption { type = t.str; description = "The host's wired LAN interface; it joins the bridge."; };
+
+    firmwareVendor = lib.mkOption {
+      type = t.nullOr t.str;
+      default = null;
+      description = "Firmware vendor string to build into the guest's OVMF; null keeps stock OVMF.";
+    };
+  };
+
+  config = lib.mkIf (config.theos.enable && cfg.enable) {
+    assertions = [{
+      assertion = cfg.gpu != [ ];
+      message = "theos.vm.windows.gpu is empty";
+    }];
+
+    specialisation.windows-vm.configuration = {
+      system.nixos.tags = [ "windows-vm" ];
+
+      # ── Devices: vfio-pci takes the GPU at boot; the NVMe and Wi-Fi are bound at VM start.
+      boot.kernelParams = [
+        "amd_iommu=on" "iommu=pt"
+        "vfio-pci.ids=${lib.concatMapStringsSep "," (g: g.ids) cfg.gpu}"
+        "default_hugepagesz=1G" "hugepagesz=1G" "hugepages=${toString cfg.memGiB}"
+      ];
+      boot.initrd.kernelModules = [ "vfio_pci" "vfio" "vfio_iommu_type1" ];
+      boot.blacklistedKernelModules = [ "nvidia" "nvidia_drm" "nvidia_modeset" "nvidia_uvm" "nouveau" "nova_core" "btusb" ];
+      hardware.bluetooth.enable = lib.mkForce false;
+
+      # ── The desktop runs on the AMD iGPU; no NVIDIA environment, no local LLM (it needed the card).
+      theos.gpu = lib.mkForce "amd";
+      theos.localLlm = lib.mkForce false;
+
+      # ── Network: the host keeps its LAN address on a bridge; the VM's tap joins it.
+      # NetworkManager keeps the LAN, as in the normal boot, but now through a bridge profile;
+      # only the Wi-Fi card (passed to the VM) is off limits.
+      networking.networkmanager.unmanaged = lib.optional (cfg.wifiIf != null) "interface-name:${cfg.wifiIf}";
+      networking.networkmanager.ensureProfiles.profiles = {
+        theos-vm-bridge = {
+          connection = { id = "theos-vm-bridge"; type = "bridge"; interface-name = bridge; autoconnect = "true"; };
+          bridge.stp = "false";
+          ipv4.method = "auto";
+          ipv6.method = "auto";
+        };
+        theos-vm-lan = {
+          connection = { id = "theos-vm-lan"; type = "ethernet"; interface-name = cfg.lanIf; master = bridge; slave-type = "bridge"; autoconnect = "true"; autoconnect-priority = "100"; };
+        };
+        theos-vm-tap = {
+          connection = { id = "theos-vm-tap"; type = "tun"; interface-name = cfg.tap; master = bridge; slave-type = "bridge"; autoconnect = "true"; };
+          tun.mode = "2";
+        };
+      };
+
+      # ── Hugepages the guest's RAM comes from.
+      systemd.mounts = [{
+        what = "hugetlbfs";
+        where = hugeDir;
+        type = "hugetlbfs";
+        options = "pagesize=1G";
+        wantedBy = [ "local-fs.target" ];
+      }];
+
+      # ── Claude may use the relays' control sockets; theosd must not delete /run/theos/{usbrelay,vm} when it restarts.
+      users.groups.theos-vm = { };
+      users.users.claude.extraGroups = [ "theos-vm" ];
+
+      environment.etc."theos/vm-windows.json".source = vmConfigJson;
+      system.systemBuilderCommands = ''
+        ln -s ${configCheck} $out/vm-windows-config-check
+      '';
+      environment.systemPackages = [ qemu ];
+
+      systemd.services = lib.listToAttrs (map relayUnit usbList) // {
+        theosd.serviceConfig.RuntimeDirectoryPreserve = "yes";
+        theos-vm-bridge-fw = {
+        description = "Windows VM: only the Bridge port is reachable from the VM tap";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-pre.target" ];
+        before = [ "network.target" ];
+        path = [ pkgs.nftables ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${pkgs.nftables}/bin/nft -f ${bridgeRules}";
+          ExecStop = "${pkgs.nftables}/bin/nft delete table bridge theos_vm";
+        };
+        };
+        theos-vm-windows = {
+          description = "Windows VM (the owner's real install, passed through)";
+          wantedBy = [ "multi-user.target" ];
+          requires = map (u: "theos-usbrelay@${u.name}.service") usbList ++ [ "theos-vm-bridge-fw.service" ];
+          after = map (u: "theos-usbrelay@${u.name}.service") usbList
+            ++ [ "theos-vm-bridge-fw.service" "network.target" "NetworkManager.service" "theosd.service" ];
+          unitConfig.RequiresMountsFor = [ hugeDir vmDir ];
+          environment = {
+            THEOS_SOCK = "/run/theos/bus.sock";
+            THEOS_STATE = "/var/lib/theos";
+          };
+          serviceConfig = {
+            Type = "simple";
+            ExecStartPre = [
+              "${theos}/bin/theos vm preflight"
+              "${theos}/bin/theos vm bind"
+            ];
+            ExecStart = runner;
+            ExecStopPost = "${theos}/bin/theos vm unbind";
+            RuntimeDirectory = "theos/vm";
+            RuntimeDirectoryPreserve = "no";
+            StateDirectory = "theos/vm";
+            Restart = "no";
+            KillMode = "control-group";
+            TimeoutStopSec = 90;
+          };
+        };
+      };
+    };
+  };
+}

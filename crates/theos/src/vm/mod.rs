@@ -24,6 +24,11 @@ pub enum VmCmd {
         #[arg(long, default_value = SMBIOS_DIR)]
         smbios_dir: PathBuf,
     },
+    /// Parse and validate a VM config without touching the machine (used by the Nix build).
+    CheckConfig {
+        #[arg(long, default_value = CONFIG_PATH)]
+        config: PathBuf,
+    },
     /// Safety checks before the VM may take the NVMe (clean NTFS, unmounted, TPM free). Needs root.
     Preflight {
         #[arg(long, default_value = CONFIG_PATH)]
@@ -54,6 +59,10 @@ fn start_bound(c: &args::VmConfig) -> Vec<String> {
 
 pub fn run(cmd: VmCmd) -> crate::cli::Out {
     match cmd {
+        VmCmd::CheckConfig { config } => {
+            let c = args::VmConfig::load(&config)?;
+            Ok(json!({"ok": true, "gpu": c.gpu.len(), "vcpus": c.vcpus.len(), "usb": c.usb.len(), "stealth": c.stealth}))
+        }
         VmCmd::Preflight { config } => {
             let c = args::VmConfig::load(&config)?;
             let checks = preflight::preflight_checks(&preflight::Paths::default(), &c.nvme);
