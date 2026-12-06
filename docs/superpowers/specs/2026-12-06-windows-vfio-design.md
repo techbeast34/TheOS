@@ -130,6 +130,32 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
 - **Pause key:** the VM runs as a system service, not in Claude's process tree. Super+Escape
   freezes Claude, and the owner's Windows keeps running.
 
+### 2b. Wi-Fi and Bluetooth passthrough (owner, 12-06)
+
+Goal: Windows keeps its own pairings and networks, so passkeys (phone-as-passkey over BLE),
+Bluetooth controllers and headsets work as on bare metal.
+
+- **Wi-Fi:** Realtek RTL8851BE, PCIe 08:00.0, IOMMU group 18 (alone apart from its bridge),
+  `reset_method` flr. It goes to vfio-pci at VM start, the same way as the NVMe. The host
+  doesn't use it (the host is on Ethernet `enp7s0`; `wlp8s0` is down). Windows gets the same
+  MAC and its saved networks.
+- **Bluetooth:** not part of the Wi-Fi PCI device. It is the combo card's USB half,
+  `0bda:b850`, on chipset USB port 1-8 (controller 0f:00.0). That controller also carries the
+  keyboard, so the controller can't be passed whole.
+  - The device is passed whole with QEMU `usb-host,hostbus=1,hostport=8` on the VM's xHCI. It
+    doesn't go through the relay: interface 1 has isochronous (SCO voice) endpoints, and the
+    device carries no host-keyboard traffic.
+  - Windows sees the same adapter (same BD_ADDR), so its stored link keys keep paired
+    controllers and headsets working.
+  - In `windows-vm` mode the host turns Bluetooth off (`hardware.bluetooth.enable = false`,
+    `btusb` blacklisted), so bluez never fights QEMU for the device.
+- **Pause-key caveat:** only the wired Apex Pro is filtered. A Bluetooth keyboard paired in
+  Windows would send Super+Escape straight to Windows. The pause stays reachable through
+  the Bridge's pause button and through a monitor on an iGPU port.
+- **Capture caveat:** while Windows uses its own Wi-Fi, that traffic never crosses the host,
+  so `theos vm pcap` on the tap doesn't see it. The internet path is the owner's choice (see
+  Owner decisions).
+
 ### 3. Input relay (`crates/theos-usbrelay`, Rust)
 
 - A man-in-the-middle on the usbredir protocol:
@@ -279,6 +305,9 @@ touching any online game.
   - The Bridge always carries the cockpit.
   - When a monitor is connected to an iGPU (motherboard) port, Hyprland on the iGPU shows the
     cockpit there too, for debugging. It follows hotplug: no monitor means headless.
+- **Open: Windows' internet path while the VM runs.** Either over the host (e1000e on the LAN
+  bridge, so all traffic is capturable) with Wi-Fi passed through but not auto-connecting, or
+  over its own Wi-Fi.
 - **Recommended before the first VM boot:** the owner makes a Windows restore point or a disk
   image. A passed-through disk has no snapshot.
 - **Known side effects:** the VM's NIC is a new adapter to Windows.

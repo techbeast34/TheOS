@@ -30,7 +30,9 @@ TheOS. The cockpit and Claude's eyes and hands reach Windows through a Bridge ap
 - VM memory: 24 GiB as 1 GiB hugepages (`hugepagesz=1G hugepages=24` on the `windows-vm` entry
   only). VM CPU: 6 cores / 12 threads, pinned. The host keeps cores 0–1 and their SMT siblings.
 - The GPU (01:00.0, 01:00.1) is bound to vfio-pci at boot in `windows-vm`. The NVMe (02:00.0)
-  is bound at VM start, **after** the read-only preflight. PCI addresses, ids, USB port paths
+  and the Wi-Fi card (08:00.0, RTL8851BE) are bound at VM start, **after** the read-only
+  preflight. Bluetooth (USB `0bda:b850`, port 1-8) is passed whole with QEMU `usb-host` by
+  port, not through the relay; the host's Bluetooth is off in `windows-vm`. PCI addresses, ids, USB port paths
   and MACs live in `/etc/theos-local`, never in the public repo.
 - `-cpu host`; SMBIOS from `/sys/firmware/dmi/tables`; GPU `x-pci-sub-vendor-id` and
   `x-pci-sub-device-id` set to the real values.
@@ -307,7 +309,7 @@ Behaviour:
 
 **Interfaces:**
 - Produces:
-  - `pub struct VmConfig { gpu: Vec<PciDev{addr, sub_vendor, sub_device}>, nvme: String, mem_gib: u32 /*24*/, vcpus: Vec<u32>, usb: Vec<RelayDev{name, sock}>, nic_mac: String, lan_bridge: String, bridge_if: String, ovmf_code: String, ovmf_vars: String, stealth: bool }`,
+  - `pub struct VmConfig { gpu: Vec<PciDev{addr, sub_vendor, sub_device}>, nvme: String, mem_gib: u32 /*24*/, vcpus: Vec<u32>, usb: Vec<RelayDev{name, sock}>, wifi: Option<String> /*pci addr*/, bt_port: Option<(u8 /*bus*/, String /*port*/)>, nic_mac: String, lan_bridge: String, bridge_if: String, ovmf_code: String, ovmf_vars: String, stealth: bool }`,
     loaded from `/etc/theos/vm-windows.json` (written by Task 8's module)
   - `pub fn qemu_args(c: &VmConfig, smbios: &Path, acpi_ids: Option<(String,String)>) -> Vec<String>`
   - `pub fn host_acpi_ids(facp: &[u8]) -> (String /*OEMID bytes 10..16*/, String /*OEM table id 16..24*/)`
@@ -316,6 +318,9 @@ Behaviour:
 - [ ] **Step 1: Write the failing tests** (`args`):
   - `memory_is_24g_hugepages`: contains `memory-backend-file,id=mem,size=24G,mem-path=/dev/hugepages1G,share=off,prealloc=on`.
   - `gpu_subids_passed`: `vfio-pci,host=01:00.0,…,x-pci-sub-vendor-id=…`.
+  - `wifi_passthrough`: `vfio-pci,host=08:00.0` when `wifi` is set.
+  - `bt_usb_host_by_port`: `usb-host,bus=xhci.0,hostbus=1,hostport=8` when `bt_port` is set,
+    and no usbredir chardev for it.
   - `tpm_passthrough`: `tpm-passthrough,id=tpm0,path=/dev/tpm0` and `tpm-tis,tpmdev=tpm0`.
   - `smbios_file`: `-smbios file=<path>`.
   - `stealth_cpu`: with stealth, `-cpu host,-hypervisor,kvm=off,topoext=on` and no `hv_`
@@ -349,13 +354,17 @@ Behaviour:
     - the probe isn't Clean;
     - `/dev/tpm0` is open by anything.
   - `pub fn bind_vfio(pci) / unbind_vfio(pci)`, using `driver_override` plus
-    `drivers_probe` through sysfs.
+    `drivers_probe` through sysfs. `theos vm bind|unbind` handles every device in the
+    config's start-bound list (the NVMe, plus the Wi-Fi when set). They are rolled back in
+    reverse order if one fails.
 
 - [ ] **Step 1: Write the failing tests**
   - `probe_codes`.
   - `mounted_partition_refuses`, with a mountinfo fixture that has `/dev/nvme0n1p3`
     mounted.
   - `bind_writes_driver_override`, with a tempdir sysfs root.
+  - `bind_rolls_back_on_failure`: the NVMe binds, the Wi-Fi fails, and the NVMe returns to
+    `nvme`.
 - [ ] **Step 2:** Run. Expect FAIL. **Step 3:** Implement. **Step 4:** Run. Expect PASS.
 - [ ] **Step 5:** Commit: "vm: preflight (ro NTFS probe, mounts, TPM) and NVMe vfio binding".
 
@@ -370,11 +379,13 @@ Behaviour:
 - Options under `theos.vm.windows`:
   - `enable`, `stealth` (default `true`), `memGiB` (24), `vcpus` (list);
   - `gpu` (list of `{addr, ids, subVendor, subDevice}`), `nvme` (addr);
-  - `usb` (attrs name → port path), `nicMac`.
+  - `usb` (attrs name → port path), `wifi` (pci addr or null), `btPort` (`{bus, port}` or
+    null), `nicMac`.
 - Writes `/etc/theos/vm-windows.json` (Task 6's `VmConfig`).
 - `specialisation.windows-vm.configuration`:
   - kernel params `amd_iommu=on iommu=pt vfio-pci.ids=<gpu ids> default_hugepagesz=1G hugepagesz=1G hugepages=24`;
-  - `boot.blacklistedKernelModules = ["nvidia" "nvidia_drm" "nvidia_modeset" "nvidia_uvm" "nouveau" "nova_core"]`;
+  - `boot.blacklistedKernelModules = ["nvidia" "nvidia_drm" "nvidia_modeset" "nvidia_uvm" "nouveau" "nova_core" "btusb"]`,
+    `hardware.bluetooth.enable = false`, and NetworkManager ignores `wlp8s0`;
   - Hyprland on amdgpu;
   - `theos-usbrelay@<name>` units: `Restart=always`, `--control /run/theos/usbrelay/<name>.ctl`,
     `StateDirectory=theos/usbrelay`, `KillMode=control-group`,
@@ -413,7 +424,11 @@ Nothing is coded here. Every step needs a human present.
   check:
   - `slmgr /xpr` shows activated;
   - Device Manager shows the 5070 and the NQ700;
-  - `tpm.msc` shows the same manufacturer as on bare metal.
+  - `tpm.msc` shows the same manufacturer as on bare metal;
+  - Bluetooth: paired controllers and headsets reconnect without re-pairing, and a phone
+    passkey sign-in works (the owner tests);
+  - Wi-Fi: the adapter shows with the same MAC, and follows the owner's internet-path
+    choice.
 - [ ] **Step 4:** The owner launches one game. Re-hash after shutdown: no baseline file
   changed, and new bytes are under 5% of the cache size. Record it in machine.md.
 - [ ] **Step 5: Reset bug.**
