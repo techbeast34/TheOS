@@ -137,7 +137,11 @@ impl<H: Hooks> Filter<H> {
     fn handle(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> Action {
         self.last_id = self.last_id.max(id);
         if self.mouse.contains_key(&ep) {
-            return self.handle_mouse(ep, data, id, ids64);
+            // A combo endpoint (report ids) may carry keyboard reports too: only
+            // real mouse reports stop here, the rest go on to the pause filter.
+            if let Some(a) = self.handle_mouse(ep, data, id, ids64) {
+                return a;
+            }
         }
         let (act, seen) = self.handle_kbd(ep, data, id, ids64);
         let Some((key, human_set)) = seen else { return act };
@@ -212,24 +216,24 @@ impl<H: Hooks> Filter<H> {
         (Action::Forward, Some((key, now)))
     }
 
-    fn handle_mouse(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> Action {
-        self.human();
+    /// `None`: not a mouse report (wrong id or length).
+    fn handle_mouse(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> Option<Action> {
         let layouts = &self.mouse[&ep];
         let first = data.first().copied();
-        let Some(l) = layouts.iter().find(|l| l.report_id.is_none() || l.report_id == first) else {
-            return Action::Forward;
-        };
+        let l = layouts.iter().find(|l| l.report_id.is_none() || l.report_id == first)?;
         if data.len() != l.len {
-            return Action::Forward;
+            return None;
         }
+        self.human();
+        let l = &self.mouse[&ep].iter().find(|l| l.report_id.is_none() || l.report_id == first)?.clone();
         let held = l.buttons_of(data);
         let key = (ep, l.report_id);
         self.human_buttons.insert(key, held);
         if self.claude_buttons != 0 {
             let merged = l.or_buttons(data, self.claude_buttons);
-            return Action::Replace(interrupt_packet(id, ep, &merged, ids64));
+            return Some(Action::Replace(interrupt_packet(id, ep, &merged, ids64)));
         }
-        Action::Forward
+        Some(Action::Forward)
     }
 
     /// Boot-style layout (modifier bitmap + key array) on the lowest endpoint,
@@ -961,5 +965,35 @@ mod tests {
             assert_eq!(&c[0..8], &[103, 0, 0, 0, 12, 0, 0, 0]);
             assert_eq!(c[12], 0x81);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn combo_endpoint_keyboard_reports_still_filtered() {
+        // One endpoint: mouse report id 1 + keyboard report id 2.
+        let mut kb = boot();
+        kb.report_id = Some(2);
+        kb.len = 9;
+        let (mut qemu, qa) = duplex(1 << 20);
+        let (mut dev, db) = duplex(1 << 20);
+        let rec = Rec::default();
+        let extra = Extra { mouse: HashMap::from([(0x81, vec![xm2()])]), pace: HashMap::new(), inject: None };
+        let h = tokio::spawn(relay_inject(qa, db, HashMap::from([(0x81, vec![kb])]), extra, rec.clone()));
+        let l = xm2();
+        let m1 = pkt(1, 0x81, &encode_mouse(&l, 1, 3, 4, 0));
+        let esc = |m: u8| {
+            let mut v = vec![2u8];
+            v.extend(rep(m, &[0x29]));
+            v
+        };
+        dev.write_all(&m1).await.unwrap();
+        dev.write_all(&pkt(2, 0x81, &esc(LG))).await.unwrap();
+        dev.shutdown().await.unwrap();
+        h.await.unwrap().unwrap();
+        let mut out = Vec::new();
+        qemu.read_to_end(&mut out).await.unwrap();
+        let mut want = m1;
+        want.extend(pkt(2, 0x81, &[2, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(out, want);
+        assert_eq!(rec.0.lock().unwrap().0, 1);
     }
 }

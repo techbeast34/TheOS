@@ -40,6 +40,9 @@ struct Cli {
     /// Control socket for Claude's injected input (JSON lines); without it nothing is injected
     #[arg(long)]
     control: Option<PathBuf>,
+    /// Group that may use the control socket (it is made mode 0660 and chowned to it)
+    #[arg(long)]
+    control_group: Option<String>,
     /// Seed for the keystroke timing jitter (tests); default: from the clock
     #[arg(long, hide = true)]
     seed: Option<u64>,
@@ -81,7 +84,7 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
     let slot: Slot = Arc::default();
     let control = match &cli.control {
         Some(path) => {
-            let l = bind_control(path)?;
+            let l = bind_control(path, cli.control_group.as_deref())?;
             let (tx, mut rx) = mpsc::channel::<Inject>(16);
             let s = slot.clone();
             // Hands each command to the live session, or says there is none.

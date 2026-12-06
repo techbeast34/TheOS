@@ -338,12 +338,23 @@ impl Driver {
 }
 
 /// Create the control socket: parent dir made, a stale socket file removed.
-pub fn bind_control(path: &Path) -> Result<UnixListener> {
+pub fn bind_control(path: &Path, group: Option<&str>) -> Result<UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
     let _ = std::fs::remove_file(path);
-    UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))
+    let l = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(g) = group {
+        let c = std::ffi::CString::new(g).context("group name")?;
+        let gr = unsafe { libc::getgrnam(c.as_ptr()) };
+        anyhow::ensure!(!gr.is_null(), "unknown group {g:?}");
+        let gid = unsafe { (*gr).gr_gid };
+        let p = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).context("path")?;
+        anyhow::ensure!(unsafe { libc::chown(p.as_ptr(), u32::MAX, gid) } == 0, "chown {}: {}", path.display(), std::io::Error::last_os_error());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    Ok(l)
 }
 
 /// Serve requests until the process ends.
@@ -520,7 +531,7 @@ mod tests {
         // stale file from a crashed run is replaced, parent dir is created
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"stale").unwrap();
-        let l = bind_control(&path).unwrap();
+        let l = bind_control(&path, None).unwrap();
         let (tx, log) = fake(Err("not injectable".into()));
         let d = Arc::new(Mutex::new(Driver::new(tx, Rng::new(1))));
         tokio::spawn(serve_control(l, d));
@@ -535,10 +546,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_socket_mode_is_0660() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("m.ctl");
+        let _l = bind_control(&path, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o660);
+        assert!(bind_control(&t.path().join("n.ctl"), Some("no-such-group-xyz")).is_err());
+    }
+
+    #[tokio::test]
     async fn control_socket_ok_reply() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("a.ctl");
-        let l = bind_control(&path).unwrap();
+        let l = bind_control(&path, None).unwrap();
         let (tx, _log) = fake(Ok(()));
         tokio::spawn(serve_control(l, Arc::new(Mutex::new(Driver::new(tx, Rng::new(1))))));
         let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
