@@ -125,8 +125,8 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
     real values, so the cache keys match;
   - vfio-pci for the NVMe;
   - `usb-redir` chardevs, one per relayed device (Claude's input rides on these too);
-  - virtio-net on a host-only bridge for the Bridge app;
-  - a second virtio-net (or bridged NIC) for internet.
+  - one NIC on the LAN bridge for internet and the Bridge app (`e1000e` with stealth on; see
+    Owner decisions).
 - **Pause key:** the VM runs as a system service, not in Claude's process tree. Super+Escape
   freezes Claude, and the owner's Windows keeps running.
 
@@ -305,9 +305,18 @@ touching any online game.
   - The Bridge always carries the cockpit.
   - When a monitor is connected to an iGPU (motherboard) port, Hyprland on the iGPU shows the
     cockpit there too, for debugging. It follows hotplug: no monitor means headless.
-- **Open: Windows' internet path while the VM runs.** Either over the host (e1000e on the LAN
-  bridge, so all traffic is capturable) with Wi-Fi passed through but not auto-connecting, or
-  over its own Wi-Fi.
+- **Windows' internet path: over the host, captured passively (owner, 12-06: "as long as it
+  isn't detectable").**
+  - One `e1000e` NIC, its tap bridged onto the LAN (`br0` takes over `enp7s0` in
+    `windows-vm`). Windows gets DHCP from the real router and sees the real gateway, with
+    no QEMU user-net (10.0.2.x) tells.
+  - Capture is passive (AF_PACKET on the tap) and never in the traffic path.
+  - No TLS interception: a MITM certificate or proxy is detectable. Session keys can come
+    from an outside memory dump if needed.
+  - Wi-Fi stays passed through but doesn't auto-connect.
+  - The Bridge uses the same NIC. Its listener is on `br0`, and an nftables bridge-family
+    rule accepts its port only from the VM's tap.
+  - Remaining tell: an Intel NIC model on a board whose real NIC is a Realtek RTL8111.
 - **Recommended before the first VM boot:** the owner makes a Windows restore point or a disk
   image. A passed-through disk has no snapshot.
 - **Known side effects:** the VM's NIC is a new adapter to Windows.

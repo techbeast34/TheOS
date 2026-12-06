@@ -390,7 +390,8 @@ Behaviour:
   - `theos-usbrelay@<name>` units: `Restart=always`, `--control /run/theos/usbrelay/<name>.ctl`,
     `StateDirectory=theos/usbrelay`, `KillMode=control-group`,
     `ExecStopPost=theos-usbrelay release --port <port>`;
-  - a host-only bridge `theosbr0` at 10.77.0.1/30 with no forwarding;
+  - `br0` takes over `enp7s0` (the host keeps its LAN IP on `br0`), and the VM tap joins it;
+  - an nftables bridge-family rule allows the Bridge port only from the VM tap;
   - `theos-vm-windows.service`:
     - `ExecStartPre=theos vm preflight` and `theos vm bind`;
     - `ExecStart` = qemu with `theos vm args`, through a wrapper;
@@ -427,8 +428,8 @@ Nothing is coded here. Every step needs a human present.
   - `tpm.msc` shows the same manufacturer as on bare metal;
   - Bluetooth: paired controllers and headsets reconnect without re-pairing, and a phone
     passkey sign-in works (the owner tests);
-  - Wi-Fi: the adapter shows with the same MAC, and follows the owner's internet-path
-    choice.
+  - Wi-Fi: the adapter shows with the same MAC, set not to auto-connect; internet goes over
+    the e1000e via the router (owner, 12-06).
 - [ ] **Step 4:** The owner launches one game. Re-hash after shutdown: no baseline file
   changed, and new bytes are under 5% of the cache size. Record it in machine.md.
 - [ ] **Step 5: Reset bug.**
@@ -448,7 +449,7 @@ Nothing is coded here. Every step needs a human present.
 - Test: `bridge.rs`
 
 **Interfaces:**
-- Produces: axum on `10.77.0.1:7443` (TLS, self-signed cert in `/var/lib/theos/vm/`). Every
+- Produces: axum on the host's `br0` address, port 7443 (TLS, self-signed cert in `/var/lib/theos/vm/`). Every
   request needs `Authorization: Bearer <key>`; the key lives in
   `/var/lib/theos/vm/bridge.key` (32 random bytes, hex). Routes:
   - `/` and `/ws`, `/api/*`: the existing cockpit router;
@@ -459,12 +460,12 @@ Nothing is coded here. Every step needs a human present.
 - [ ] **Step 1: Write the failing tests**
   - `rejects_without_key` (401).
   - `accepts_with_key`.
-  - `binds_only_bridge_addr`: the listener's local address is `10.77.0.1`, never
-    `0.0.0.0`.
+  - `binds_only_br0_addr`: the listener's local address is the `br0` address, never
+    `0.0.0.0`. The nftables rule (Task 8) limits the port to the VM tap.
 - [ ] **Step 2:** Run. Expect FAIL. **Step 3:** Implement (pty via `libc::openpty`, as in
   existing code). **Step 4:** Run. Expect PASS.
 - [ ] **Step 5: Live check.** From the LAN (the Pi, read-only `curl` over ssh),
-  `https://<rig LAN IP>:7443` must fail to connect.
+  `https://<rig LAN IP>:7443` must fail to connect, while the VM connects.
 - [ ] **Step 6:** Commit: "bridge: key-checked cockpit and terminal on the host-only link".
 
 ### Task 11: Windows Bridge app
@@ -482,7 +483,7 @@ Nothing is coded here. Every step needs a human present.
   - `enum EyesResp { Png(Vec<u8>), Tree(serde_json::Value), Cursor { x: i32, y: i32 }, Ok, Err(String) }`
 
   Both are JSON over `/eyes`; PNG bytes are base64.
-- Window: wry loads `https://10.77.0.1:7443/bridge` with the key, and pins the cert
+- Window: wry loads `https://<host br0 IP>:7443/bridge` (address baked in at install) with the key, and pins the cert
   fingerprint. Tray icon: idle, connected, or **red while Claude captures** (plus a toast
   "Claude is looking at the screen"; minimum 3 s red).
 - Eyes:
@@ -490,7 +491,7 @@ Nothing is coded here. Every step needs a human present.
   - UI Automation `ControlViewWalker` to JSON (name, role, rect, path);
   - `Invoke` through the UIA patterns.
 - Installed name: neutral ("Desk Companion"), per stealth. On bare metal (no
-  10.77.0.1), it idles and its tooltip says "TheOS not running".
+  host listener), it idles and its tooltip says "TheOS not running".
 
 - [ ] **Step 1: Write the failing tests** (proto): `eyes_req_roundtrip`,
   `png_base64_roundtrip`.
