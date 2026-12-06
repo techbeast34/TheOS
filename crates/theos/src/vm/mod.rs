@@ -2,6 +2,7 @@
 
 pub mod acpi;
 pub mod args;
+pub mod preflight;
 
 use clap::Subcommand;
 use serde_json::json;
@@ -23,10 +24,56 @@ pub enum VmCmd {
         #[arg(long, default_value = SMBIOS_DIR)]
         smbios_dir: PathBuf,
     },
+    /// Safety checks before the VM may take the NVMe (clean NTFS, unmounted, TPM free). Needs root.
+    Preflight {
+        #[arg(long, default_value = CONFIG_PATH)]
+        config: PathBuf,
+    },
+    /// Bind the start-bound devices (NVMe, Wi-Fi if set) to vfio-pci; rolls back on failure. Needs root.
+    Bind {
+        #[arg(long, default_value = CONFIG_PATH)]
+        config: PathBuf,
+    },
+    /// Return the start-bound devices to their native drivers. Needs root.
+    Unbind {
+        #[arg(long, default_value = CONFIG_PATH)]
+        config: PathBuf,
+    },
+    /// Hash the shader caches (NVIDIA DXCache/GLCache, Steam shadercache) under a Windows root. Read-only.
+    CacheHash {
+        /// Root of the Windows volume (e.g. a read-only mount).
+        root: PathBuf,
+    },
+}
+
+/// Devices handed to the VM at start: the NVMe, plus the Wi-Fi card when set.
+fn start_bound(c: &args::VmConfig) -> Vec<String> {
+    std::iter::once(c.nvme.clone()).chain(c.wifi.clone()).collect()
 }
 
 pub fn run(cmd: VmCmd) -> crate::cli::Out {
     match cmd {
+        VmCmd::Preflight { config } => {
+            let c = args::VmConfig::load(&config)?;
+            let checks = preflight::preflight_checks(&preflight::Paths::default(), &c.nvme);
+            match checks.iter().find(|x| !x.ok) {
+                None => Ok(json!({"ok": true, "checks": checks})),
+                Some(bad) => {
+                    let v = json!({"ok": false, "error": format!("{}: {}", bad.name, bad.detail), "checks": checks});
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                    std::process::exit(1);
+                }
+            }
+        }
+        VmCmd::Bind { config } => {
+            let c = args::VmConfig::load(&config)?;
+            Ok(json!({"ok": true, "bound": preflight::bind_all(&preflight::SysfsPci::real(), &start_bound(&c))?}))
+        }
+        VmCmd::Unbind { config } => {
+            let c = args::VmConfig::load(&config)?;
+            Ok(json!({"ok": true, "released": preflight::unbind_all(&preflight::SysfsPci::real(), &start_bound(&c))?}))
+        }
+        VmCmd::CacheHash { root } => preflight::cache_hash(&root),
         VmCmd::Args { config, smbios_dir } => {
             let c = args::VmConfig::load(&config)?;
             let ids = if c.stealth {
