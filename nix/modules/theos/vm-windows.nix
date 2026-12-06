@@ -57,37 +57,99 @@ let
     cpus = [int(c) for c in sys.argv[1].split(",")]
     sock_path = sys.argv[2]
     def log(m): print("theos-vm-pin:", m, flush=True)
-    s = None
-    for _ in range(120):
-        try:
-            s = socket.socket(socket.AF_UNIX)
-            s.connect(sock_path)
-            break
-        except OSError:
-            s = None
+    def fail(m):
+        # A journal line a human can grep for; the VM keeps running, unpinned.
+        print("theos-vm-pin: PINNING FAILED: " + m + " (vCPUs run unpinned)", file=sys.stderr, flush=True)
+        os._exit(0)  # no interpreter teardown: a half-dead QMP socket file must not print a traceback
+    def pin():
+        s = None
+        for _ in range(120):
+            try:
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(sock_path)
+                break
+            except OSError:
+                s = None
+                time.sleep(0.5)
+        if s is None:
+            fail("QMP socket never appeared")
+        f = s.makefile("rw")
+        def cmd(c):
+            f.write(json.dumps({"execute": c}) + "\n"); f.flush()
+            while True:
+                line = f.readline()
+                if not line:
+                    raise EOFError("QMP closed")
+                r = json.loads(line)
+                if "return" in r or "error" in r:
+                    return r
+        if not f.readline():
+            raise EOFError("QMP closed before greeting")
+        cmd("qmp_capabilities")
+        threads = None
+        for _ in range(60):
+            r = cmd("query-cpus-fast").get("return", [])
+            if len(r) >= len(cpus):
+                threads = sorted(r, key=lambda c: c["cpu-index"]); break
             time.sleep(0.5)
-    if s is None:
-        log("QMP socket never appeared; vCPUs not pinned"); sys.exit(0)
-    f = s.makefile("rw")
-    def cmd(c):
-        f.write(json.dumps({"execute": c}) + "\n"); f.flush()
-        while True:
-            r = json.loads(f.readline())
-            if "return" in r or "error" in r:
-                return r
-    f.readline()  # greeting
-    cmd("qmp_capabilities")
-    threads = None
-    for _ in range(60):
-        r = cmd("query-cpus-fast").get("return", [])
-        if len(r) >= len(cpus):
-            threads = sorted(r, key=lambda c: c["cpu-index"]); break
-        time.sleep(0.5)
-    if threads is None:
-        log("QMP did not list the vCPUs; not pinned"); sys.exit(0)
-    for c, host in zip(threads, cpus):
-        p = subprocess.run(["taskset", "-pc", str(host), str(c["thread-id"])], capture_output=True, text=True)
-        log("vcpu %d (tid %d) -> cpu %d: %s" % (c["cpu-index"], c["thread-id"], host, "ok" if p.returncode == 0 else p.stderr.strip()))
+        if threads is None:
+            fail("QMP did not list the vCPUs")
+        bad = 0
+        for c, host in zip(threads, cpus):
+            p = subprocess.run(["taskset", "-pc", str(host), str(c["thread-id"])], capture_output=True, text=True)
+            ok = p.returncode == 0
+            bad += not ok
+            log("vcpu %d (tid %d) -> cpu %d: %s" % (c["cpu-index"], c["thread-id"], host, "ok" if ok else p.stderr.strip()))
+        if bad:
+            fail("%d vCPU(s) could not be pinned" % bad)
+    try:
+        pin()
+    except Exception as e:
+        fail("%s: %s" % (type(e).__name__, e))
+  '';
+
+  # ExecStop: ask Windows to shut down (ACPI power button over QMP) and wait for QEMU to
+  # exit, so stopping the unit, or rebooting/powering off the host, never cuts power to the
+  # real install on the NVMe. systemd sends SIGTERM only after TimeoutStopSec.
+  stopScript = pkgs.writeText "theos-vm-stop.py" ''
+    import json, os, socket, sys, time
+    pid = int(sys.argv[1]); sock_path = sys.argv[2]; wait = int(sys.argv[3])
+    def log(m): print("theos-vm-stop:", m, flush=True)
+    def alive():
+        try:
+            os.kill(pid, 0); return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    if pid <= 0 or not alive():
+        log("QEMU is not running; nothing to do"); sys.exit(0)
+    try:
+        s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sock_path)
+        f = s.makefile("rw")
+        f.readline()
+        for c in ("qmp_capabilities", "system_powerdown"):
+            f.write(json.dumps({"execute": c}) + "\n"); f.flush()
+            while True:
+                line = f.readline()
+                if not line:
+                    raise EOFError("QMP closed")
+                r = json.loads(line)
+                if "return" in r or "error" in r:
+                    break
+            log("%s -> %s" % (c, json.dumps(r)))
+            if "error" in r:
+                raise RuntimeError(c + " failed")
+        log("power button pressed; waiting up to %ds for Windows to shut down" % wait)
+    except Exception as e:
+        log("could not ask Windows to shut down (%s: %s); systemd will now SIGTERM QEMU" % (type(e).__name__, e))
+        os._exit(0)
+    t0 = time.time()
+    while alive():
+        if time.time() - t0 > wait:
+            log("Windows still running after %ds; handing over to SIGTERM" % wait); sys.exit(0)
+        time.sleep(1)
+    log("QEMU exited after %ds: clean shutdown" % (time.time() - t0))
   '';
 
   # Reads the argv from `theos vm args` and becomes QEMU.
@@ -144,6 +206,7 @@ let
       chain input {
         type filter hook input priority filter; policy accept;
         iifname != "${cfg.tap}" accept
+        ct state established,related accept
         ether type arp accept
         icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
         ip protocol tcp tcp dport ${toString bridgePort} accept
@@ -167,7 +230,7 @@ in
 
     vcpus = lib.mkOption {
       type = t.listOf t.int;
-      description = "Host CPUs (logical) the guest's vCPUs are pinned to, in vCPU order.";
+      description = "Host CPUs (logical) the guest's vCPUs are pinned to, in vCPU order, SMT sibling pairs adjacent (guest threads 2n and 2n+1 share one host core).";
     };
 
     gpu = lib.mkOption {
@@ -202,6 +265,10 @@ in
 
     nicMac = lib.mkOption { type = t.str; description = "MAC address of the guest's NIC."; };
     tap = lib.mkOption { type = t.str; default = "tapvm0"; description = "Name of the guest's tap device."; };
+    lanMac = lib.mkOption {
+      type = t.str;
+      description = "MAC address of the LAN interface; the bridge takes it over so the host keeps its DHCP lease and address.";
+    };
     lanIf = lib.mkOption { type = t.str; description = "The host's wired LAN interface; it joins the bridge."; };
 
     firmwareVendor = lib.mkOption {
@@ -241,7 +308,9 @@ in
       networking.networkmanager.ensureProfiles.profiles = {
         theos-vm-bridge = {
           connection = { id = "theos-vm-bridge"; type = "bridge"; interface-name = bridge; autoconnect = "true"; };
-          bridge.stp = "false";
+          # The bridge must keep the NIC's MAC (else udev/NM pick another and the router hands out a new lease).
+          bridge = { stp = "false"; mac-address = cfg.lanMac; };
+          ethernet.cloned-mac-address = cfg.lanMac;
           ipv4.method = "auto";
           ipv6.method = "auto";
         };
@@ -276,17 +345,17 @@ in
       systemd.services = lib.listToAttrs (map relayUnit usbList) // {
         theosd.serviceConfig.RuntimeDirectoryPreserve = "yes";
         theos-vm-bridge-fw = {
-        description = "Windows VM: only the Bridge port is reachable from the VM tap";
-        wantedBy = [ "multi-user.target" ];
-        after = [ "network-pre.target" ];
-        before = [ "network.target" ];
-        path = [ pkgs.nftables ];
-        serviceConfig = {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          ExecStart = "${pkgs.nftables}/bin/nft -f ${bridgeRules}";
-          ExecStop = "${pkgs.nftables}/bin/nft delete table bridge theos_vm";
-        };
+          description = "Windows VM: only the Bridge port is reachable from the VM tap";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network-pre.target" ];
+          before = [ "network.target" ];
+          path = [ pkgs.nftables ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${pkgs.nftables}/bin/nft -f ${bridgeRules}";
+            ExecStop = "${pkgs.nftables}/bin/nft delete table bridge theos_vm";
+          };
         };
         theos-vm-windows = {
           description = "Windows VM (the owner's real install, passed through)";
@@ -306,13 +375,14 @@ in
               "${theos}/bin/theos vm bind"
             ];
             ExecStart = runner;
+            ExecStop = "${pkgs.python3}/bin/python3 ${stopScript} $MAINPID /run/theos/vm/qmp.sock 280";
             ExecStopPost = "${theos}/bin/theos vm unbind";
             RuntimeDirectory = "theos/vm";
             RuntimeDirectoryPreserve = "no";
             StateDirectory = "theos/vm";
             Restart = "no";
             KillMode = "control-group";
-            TimeoutStopSec = 90;
+            TimeoutStopSec = 300;
           };
         };
       };
