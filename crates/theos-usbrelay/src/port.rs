@@ -3,10 +3,11 @@
 //! The port is a sysfs device name such as `1-2`. Whatever sits there now is
 //! "the device", even if its PID changed (keyboard firmware bootloader).
 
-use crate::hid::{parse_report_descriptor, KbdLayout};
+use crate::hid::{parse_mouse_layouts, parse_report_descriptor, KbdLayout, MouseLayout};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const SYSFS: &str = "/sys";
 
@@ -22,9 +23,20 @@ pub struct UsbDev {
     pub hid_eps: Vec<u8>,
     /// Interrupt-IN endpoints of boot-keyboard interfaces (class 03, protocol 01).
     pub kbd_eps: Vec<u8>,
+    /// Polling interval of each HID interrupt-IN endpoint (sysfs `interval`, e.g. 125us, 1ms).
+    pub intervals: HashMap<u8, Duration>,
 }
 
 impl UsbDev {
+    /// Parsed mouse layouts per endpoint (endpoints without relative X/Y are left out).
+    pub fn mouse_layouts(&self) -> HashMap<u8, Vec<MouseLayout>> {
+        self.hid_descs
+            .iter()
+            .map(|(ep, d)| (*ep, parse_mouse_layouts(d)))
+            .filter(|(_, l)| !l.is_empty())
+            .collect()
+    }
+
     /// Parsed keyboard layouts per endpoint (endpoints without keyboard fields are left out).
     pub fn layouts(&self) -> HashMap<u8, Vec<KbdLayout>> {
         self.hid_descs
@@ -57,8 +69,17 @@ pub fn interfaces(root: &Path, port: &str) -> Vec<String> {
     v
 }
 
-/// The interface's interrupt-IN endpoint address (bit 7 set), if any.
-fn interrupt_in_ep(iface: &Path) -> Option<u8> {
+/// sysfs `interval` text ("125us", "8ms") as a duration.
+fn parse_interval(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    if let Some(n) = s.strip_suffix("us") {
+        return n.trim().parse().ok().map(Duration::from_micros);
+    }
+    s.strip_suffix("ms")?.trim().parse().ok().map(Duration::from_millis)
+}
+
+/// The interface's interrupt-IN endpoint address (bit 7 set) and its polling interval, if any.
+fn interrupt_in_ep(iface: &Path) -> Option<(u8, Option<Duration>)> {
     for e in std::fs::read_dir(iface).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if !name.starts_with("ep_") {
@@ -69,7 +90,7 @@ fn interrupt_in_ep(iface: &Path) -> Option<u8> {
         let addr = read_trim(&p.join("bEndpointAddress")).and_then(|a| u8::from_str_radix(&a, 16).ok());
         if let (Some(ty), Some(addr)) = (ty, addr) {
             if ty == "Interrupt" && addr & 0x80 != 0 {
-                return Some(addr);
+                return Some((addr, read_trim(&p.join("interval")).and_then(|i| parse_interval(&i))));
             }
         }
     }
@@ -92,15 +113,18 @@ pub fn resolve(sysfs_root: &Path, port: &str) -> Option<UsbDev> {
     let num = |f: &str| read_trim(&dir.join(f))?.parse::<u32>().ok();
     let hex = |f: &str| u16::from_str_radix(&read_trim(&dir.join(f))?, 16).ok();
     let (busnum, devnum, vid, pid) = (num("busnum")?, num("devnum")?, hex("idVendor")?, hex("idProduct")?);
-    let (mut hid_descs, mut hid_eps, mut kbd_eps) = (HashMap::new(), Vec::new(), Vec::new());
+    let (mut hid_descs, mut hid_eps, mut kbd_eps, mut intervals) = (HashMap::new(), Vec::new(), Vec::new(), HashMap::new());
     for i in interfaces(sysfs_root, port) {
         let ip = devices(sysfs_root).join(&i);
-        let Some(ep) = interrupt_in_ep(&ip) else { continue };
+        let Some((ep, interval)) = interrupt_in_ep(&ip) else { continue };
         let class = read_trim(&ip.join("bInterfaceClass"));
         let proto = read_trim(&ip.join("bInterfaceProtocol"));
         let desc = report_descriptor(&ip);
         if class.as_deref() == Some("03") || desc.is_some() {
             hid_eps.push(ep);
+            if let Some(i) = interval {
+                intervals.insert(ep, i);
+            }
             if class.as_deref() == Some("03") && proto.as_deref() == Some("01") {
                 kbd_eps.push(ep);
             }
@@ -109,7 +133,7 @@ pub fn resolve(sysfs_root: &Path, port: &str) -> Option<UsbDev> {
             hid_descs.insert(ep, d);
         }
     }
-    Some(UsbDev { busnum, devnum, vid, pid, hid_descs, hid_eps, kbd_eps })
+    Some(UsbDev { busnum, devnum, vid, pid, hid_descs, hid_eps, kbd_eps, intervals })
 }
 
 /// Ask the kernel to (re)probe every interface of the port, so the HID driver
@@ -185,6 +209,18 @@ mod tests {
         assert_eq!((d.hid_eps.clone(), d.kbd_eps.clone()), (vec![0x81, 0x82], vec![0x81]));
         let l = d.layouts();
         assert_eq!(l[&0x81].len(), 1);
+    }
+
+    #[test]
+    fn interval_parsed_from_sysfs_text() {
+        assert_eq!(parse_interval("125us\n"), Some(Duration::from_micros(125)));
+        assert_eq!(parse_interval("8ms"), Some(Duration::from_millis(8)));
+        assert_eq!(parse_interval("fast"), None);
+        let t = tempfile::tempdir().unwrap();
+        tree(t.path(), 1, 7, "1038", "1612", BOOT);
+        put(&t.path().join("bus/usb/devices/1-2:1.0/ep_81/interval"), "125us\n");
+        let d = resolve(t.path(), "1-2").unwrap();
+        assert_eq!(d.intervals[&0x81], Duration::from_micros(125));
     }
 
     #[test]

@@ -12,7 +12,10 @@ use theos_usbrelay::desc::DescStore;
 use theos_usbrelay::hid::KbdLayout;
 use theos_usbrelay::hooks::BusHooks;
 use theos_usbrelay::port::{self, UsbDev};
-use theos_usbrelay::relay::relay;
+use theos_usbrelay::inject::{bind_control, serve_control, Driver, Rng};
+use theos_usbrelay::relay::{relay_inject, Extra, Inject};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::mpsc;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::process::{Child, Command};
 
@@ -34,9 +37,18 @@ struct Cli {
     /// Where report descriptors are persisted (<state-dir>/<vid>-<pid>/<ep>.bin)
     #[arg(long, default_value = "/var/lib/theos/usbrelay")]
     state_dir: PathBuf,
+    /// Control socket for Claude's injected input (JSON lines); without it nothing is injected
+    #[arg(long)]
+    control: Option<PathBuf>,
+    /// Seed for the keystroke timing jitter (tests); default: from the clock
+    #[arg(long, hide = true)]
+    seed: Option<u64>,
     #[command(subcommand)]
     cmd: Option<Sub>,
 }
+
+/// Where the control socket's commands go: the current VM session, if any.
+type Slot = Arc<StdMutex<Option<mpsc::Sender<Inject>>>>;
 
 #[derive(Subcommand)]
 enum Sub {
@@ -66,9 +78,38 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
     let hooks = BusHooks::spawn(&name);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut store = DescStore::new(cli.state_dir.clone());
+    let slot: Slot = Arc::default();
+    let control = match &cli.control {
+        Some(path) => {
+            let l = bind_control(path)?;
+            let (tx, mut rx) = mpsc::channel::<Inject>(16);
+            let s = slot.clone();
+            // Hands each command to the live session, or says there is none.
+            tokio::spawn(async move {
+                while let Some(i) = rx.recv().await {
+                    let target = s.lock().unwrap().clone();
+                    let Some(t) = target else {
+                        if let Some(r) = i.reply {
+                            let _ = r.send(Err("not connected: the VM has not opened this device".into()));
+                        }
+                        continue;
+                    };
+                    if let Err(e) = t.send(i).await {
+                        if let Some(r) = e.0.reply {
+                            let _ = r.send(Err("not connected: the VM session just ended".into()));
+                        }
+                    }
+                }
+            });
+            let rng = cli.seed.map_or_else(Rng::from_clock, Rng::new);
+            let d = Arc::new(tokio::sync::Mutex::new(Driver::new(tx, rng)));
+            Some(tokio::spawn(serve_control(l, d)))
+        }
+        None => None,
+    };
 
     tokio::select! {
-        r = serve(&cli, &listener, &hooks, &mut store) => { eprintln!("theos-usbrelay: stopped: {r:?}"); }
+        r = serve(&cli, &listener, &hooks, &mut store, &slot) => { eprintln!("theos-usbrelay: stopped: {r:?}"); }
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -77,6 +118,10 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = port::release(&cli.sysfs, &cli.port);
     let _ = std::fs::remove_file(&listen);
+    if let (Some(c), Some(p)) = (control, &cli.control) {
+        c.abort();
+        let _ = std::fs::remove_file(p);
+    }
     Ok(())
 }
 
@@ -122,7 +167,7 @@ async fn acquire(cli: &Cli, store: &mut DescStore, hooks: &BusHooks, last: &mut 
     }
 }
 
-async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut DescStore) -> Result<()> {
+async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut DescStore, slot: &Slot) -> Result<()> {
     let mut last: Option<(u16, u16)> = None;
     let mut fails = 0u32;
     loop {
@@ -143,7 +188,7 @@ async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut
             hooks.vm_usb("USB device attached to VM", &format!("{:04x}:{:04x} on port {}", dev.vid, dev.pid, cli.port), dev.vid, dev.pid, "attached");
             last = Some((dev.vid, dev.pid));
         }
-        let ok = match session(cli, &dev, qemu, hooks.clone()).await {
+        let ok = match session(cli, &dev, qemu, hooks.clone(), slot).await {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("theos-usbrelay: session ended: {e:#}");
@@ -165,7 +210,7 @@ async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut
     }
 }
 
-async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: BusHooks) -> Result<()> {
+async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: BusHooks, slot: &Slot) -> Result<()> {
     // usbredirect connects out (--to), so we listen first: no race on startup.
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let addr = tcp.local_addr()?;
@@ -175,7 +220,18 @@ async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: B
         .context("usbredirect did not connect")??;
     dev_side.set_nodelay(true).ok();
     let layouts: HashMap<u8, Vec<KbdLayout>> = dev.layouts();
-    relay(qemu, dev_side, layouts, hooks).await
+    let (tx, rx) = mpsc::channel(16);
+    let extra = Extra {
+        mouse: dev.mouse_layouts(),
+        pace: dev.intervals.clone(),
+        inject: cli.control.is_some().then_some(rx),
+    };
+    if cli.control.is_some() {
+        *slot.lock().unwrap() = Some(tx);
+    }
+    let r = relay_inject(qemu, dev_side, layouts, extra, hooks).await;
+    *slot.lock().unwrap() = None;
+    r
     // _child dropped here: usbredirect is killed (kill_on_drop)
 }
 
@@ -224,6 +280,9 @@ mod tests {
         assert!(c.cmd.is_none());
         assert_eq!(c.listen.unwrap().to_str(), Some("/run/theos/usbrelay/kbd.sock"));
         assert_eq!(c.state_dir.to_str(), Some("/tmp/s"));
+        assert!(c.control.is_none());
+        let c = Cli::try_parse_from(["theos-usbrelay", "--port", "1-2", "--listen", "/x", "--control", "/run/theos/usbrelay/kbd.ctl"]).unwrap();
+        assert_eq!(c.control.unwrap().to_str(), Some("/run/theos/usbrelay/kbd.ctl"));
     }
 
     fn put(p: &std::path::Path, s: &str) {

@@ -76,6 +76,7 @@ mod tests {
             hid_descs: descs.iter().map(|(e, d)| (*e, d.to_vec())).collect(),
             hid_eps: hid.to_vec(),
             kbd_eps: kbd.to_vec(),
+            intervals: HashMap::new(),
         }
     }
 
