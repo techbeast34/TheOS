@@ -29,7 +29,8 @@ pub enum VmCmd {
         #[arg(long, default_value = CONFIG_PATH)]
         config: PathBuf,
     },
-    /// Bind the start-bound devices (NVMe, Wi-Fi if set) to vfio-pci; rolls back on failure. Needs root.
+    /// Run the preflight checks and, only if they all pass, bind the start-bound devices (NVMe,
+    /// Wi-Fi if set) to vfio-pci; rolls back on failure. Refuses when preflight fails. Needs root.
     Bind {
         #[arg(long, default_value = CONFIG_PATH)]
         config: PathBuf,
@@ -67,6 +68,10 @@ pub fn run(cmd: VmCmd) -> crate::cli::Out {
         }
         VmCmd::Bind { config } => {
             let c = args::VmConfig::load(&config)?;
+            let checks = preflight::preflight_checks(&preflight::Paths::default(), &c.nvme);
+            if let Some(bad) = checks.iter().find(|x| !x.ok) {
+                anyhow::bail!("refusing to bind: preflight {}: {}", bad.name, bad.detail);
+            }
             Ok(json!({"ok": true, "bound": preflight::bind_all(&preflight::SysfsPci::real(), &start_bound(&c))?}))
         }
         VmCmd::Unbind { config } => {

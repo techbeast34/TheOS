@@ -2,7 +2,7 @@
 //! the start-bound devices, and the shader-cache hash used to compare caches.
 //!
 //! Everything reads/writes through injectable roots so tests never touch real devices.
-//! `preflight` only ever opens block devices read-only (boot sector, `ntfs-3g.probe --readonly`).
+//! `preflight` only ever opens block devices read-only (boot sector, `ntfscat`, `ntfsinfo -m`: ntfsprogs open the volume read-only).
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -12,27 +12,49 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Default probe binary (on PATH; the Nix unit points `THEOS_NTFS_PROBE` at the store path).
-pub const PROBE_BIN: &str = "ntfs-3g.probe";
+/// Directory of the ntfsprogs binaries, fixed at build time (Task 8's Nix build sets
+/// `THEOS_NTFSPROGS_BIN`). These run as root as safety checks, so there is deliberately no
+/// runtime override; PATH lookup is only the fallback when the build did not set it.
+const NTFSPROGS_BIN: Option<&str> = option_env!("THEOS_NTFSPROGS_BIN");
 
-/// Result of `ntfs-3g.probe --readonly`. Codes are ntfs-3g's `NTFS_VOLUME_*` enum
-/// (include/ntfs-3g/volume.h, and the ntfs-3g.probe(8) EXIT CODES): OK=0, CORRUPT=13,
-/// HIBERNATED=14, UNCLEAN_UNMOUNT=15, LOCKED=16, ...
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Ntfs {
-    Clean,
-    Hibernated,
-    Unclean,
-    Error(i32),
+fn ntfsprog(name: &str) -> String {
+    match NTFSPROGS_BIN {
+        Some(d) => format!("{}/{name}", d.trim_end_matches('/')),
+        None => name.to_string(),
+    }
 }
 
-pub fn classify_probe(exit: i32) -> Ntfs {
-    match exit {
-        0 => Ntfs::Clean,
-        14 => Ntfs::Hibernated,
-        15 => Ntfs::Unclean,
-        n => Ntfs::Error(n),
+/// What the first 4 bytes of `hiberfil.sys` say. `ntfs-3g.probe --readonly` cannot be used:
+/// ntfs-3g only checks the hiberfile and logfile for read-write mounts (volume.c), so it
+/// reports a hibernated or Fast-Startup volume as fine.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Hiber {
+    /// Zeroed: hibernation enabled but not hibernated.
+    Clean,
+    /// `hibr`/`HIBR`/`wake`/`WAKE`/`RSTR`/`rstr`: hibernated or Fast Startup.
+    Hibernated,
+    /// Anything else, including a short read: refuse.
+    Unknown,
+}
+
+pub fn classify_hiberfil(first4: &[u8]) -> Hiber {
+    match first4 {
+        [0, 0, 0, 0] => Hiber::Clean,
+        b"hibr" | b"HIBR" | b"wake" | b"WAKE" | b"RSTR" | b"rstr" => Hiber::Hibernated,
+        _ => Hiber::Unknown,
     }
+}
+
+/// Parse `ntfsinfo -m` output: Ok(true) when the volume DIRTY flag (0x0001) is set.
+/// Real lines look like `\tVolume Flags: 0x0000` or `\tVolume Flags: 0x0001 DIRTY`.
+pub fn parse_volume_flags(stdout: &str) -> Result<bool> {
+    let line = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Volume Flags:"))
+        .context("no 'Volume Flags' line in ntfsinfo output")?;
+    let hex = line.split_whitespace().next().unwrap_or("");
+    let v = u32::from_str_radix(hex.trim_start_matches("0x"), 16).with_context(|| format!("unparseable volume flags {line:?}"))?;
+    Ok(v & 1 != 0 || line.contains("DIRTY"))
 }
 
 /// Roots and tools, injectable for tests.
@@ -41,7 +63,8 @@ pub struct Paths {
     pub sysfs: PathBuf,
     pub dev: PathBuf,
     pub proc: PathBuf,
-    pub probe: String,
+    pub ntfscat: String,
+    pub ntfsinfo: String,
 }
 
 impl Default for Paths {
@@ -50,7 +73,8 @@ impl Default for Paths {
             sysfs: "/sys".into(),
             dev: "/dev".into(),
             proc: "/proc".into(),
-            probe: std::env::var("THEOS_NTFS_PROBE").unwrap_or_else(|_| PROBE_BIN.into()),
+            ntfscat: ntfsprog("ntfscat"),
+            ntfsinfo: ntfsprog("ntfsinfo"),
         }
     }
 }
@@ -83,31 +107,38 @@ pub struct Part {
     pub majmin: String,
 }
 
-fn subdirs(d: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
-    let mut v: Vec<_> = std::fs::read_dir(d)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            (n.starts_with(prefix) && e.path().is_dir()).then(|| (n, e.path()))
-        })
-        .collect();
+fn subdirs(d: &Path, prefix: &str) -> Result<Vec<(String, PathBuf)>> {
+    let rd = match std::fs::read_dir(d) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", d.display())),
+    };
+    let mut v = vec![];
+    for e in rd {
+        let e = e.with_context(|| format!("reading {}", d.display()))?;
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(prefix) && e.path().is_dir() {
+            v.push((n, e.path()));
+        }
+    }
     v.sort();
-    v
+    Ok(v)
 }
 
 /// Namespaces and partitions of the controller at `pci`, via
 /// `<sysfs>/bus/pci/devices/<pci>/nvme/nvme*/nvme*n*[p*]`. Empty when the controller is absent.
+/// Fails closed: a namespace or partition whose `dev` file cannot be read is an error, never skipped.
 pub fn nvme_partitions(p: &Paths, pci: &str) -> Result<Vec<Part>> {
     let base = p.sysfs.join("bus/pci/devices").join(norm_pci(pci)).join("nvme");
     let mut out = vec![];
-    for (_, cpath) in subdirs(&base, "nvme") {
-        for (ns, nspath) in subdirs(&cpath, "nvme") {
-            for (name, path) in std::iter::once((ns.clone(), nspath.clone())).chain(subdirs(&nspath, &format!("{ns}p"))) {
-                if let Ok(s) = std::fs::read_to_string(path.join("dev")) {
-                    out.push(Part { name, majmin: s.trim().to_string() });
-                }
+    for (_, cpath) in subdirs(&base, "nvme")? {
+        for (ns, nspath) in subdirs(&cpath, "nvme")? {
+            let mut devs = vec![(ns.clone(), nspath.clone())];
+            devs.extend(subdirs(&nspath, &format!("{ns}p"))?);
+            for (name, path) in devs {
+                let f = path.join("dev");
+                let s = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
+                out.push(Part { name, majmin: s.trim().to_string() });
             }
         }
     }
@@ -115,15 +146,20 @@ pub fn nvme_partitions(p: &Paths, pci: &str) -> Result<Vec<Part>> {
 }
 
 /// Device nodes (under `p.dev`) whose boot sector carries the NTFS OEM id. Read-only open.
-pub fn ntfs_partitions(p: &Paths, parts: &[Part]) -> Vec<PathBuf> {
-    parts
-        .iter()
-        .map(|x| p.dev.join(&x.name))
-        .filter(|path| {
-            let mut b = [0u8; 11];
-            std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[3..11] == b"NTFS    "
-        })
-        .collect()
+/// Fails closed: any open/read error on a device of the controller is an error, never "not NTFS".
+pub fn ntfs_partitions(p: &Paths, parts: &[Part]) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for x in parts {
+        let path = p.dev.join(&x.name);
+        let mut b = [0u8; 11];
+        std::fs::File::open(&path)
+            .and_then(|mut f| f.read_exact(&mut b))
+            .with_context(|| format!("reading boot sector of {}", path.display()))?;
+        if &b[3..11] == b"NTFS    " {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// Parts that appear in mountinfo, by `/dev/<name>` source or by major:minor.
@@ -145,74 +181,159 @@ fn mounted(p: &Paths, parts: &[Part]) -> Result<Vec<String>> {
     Ok(hit)
 }
 
-/// Pids (other than ours) holding /dev/tpm0 or /dev/tpmrm0 open.
-fn tpm_holders(p: &Paths) -> Vec<u32> {
+/// Pids (other than ours) holding /dev/tpm0 or /dev/tpmrm0 open. Fails closed: only a vanished
+/// pid or fd (ENOENT) is ignored; any other unreadable entry (e.g. EACCES when not root) is an error.
+fn tpm_holders(p: &Paths) -> Result<Vec<u32>> {
     let me = std::process::id();
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut v = vec![];
-    for e in std::fs::read_dir(&p.proc).into_iter().flatten().flatten() {
+    for e in std::fs::read_dir(&p.proc).with_context(|| format!("reading {}", p.proc.display()))? {
+        let e = e?;
         let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
         if pid == me {
             continue;
         }
-        let held = std::fs::read_dir(e.path().join("fd")).into_iter().flatten().flatten().any(|f| {
-            matches!(std::fs::read_link(f.path()), Ok(t) if t == Path::new("/dev/tpm0") || t == Path::new("/dev/tpmrm0"))
-        });
-        if held {
-            v.push(pid);
+        let fd = e.path().join("fd");
+        let rd = match std::fs::read_dir(&fd) {
+            Ok(r) => r,
+            Err(err) if gone(&err) => continue,
+            Err(err) => return Err(err).with_context(|| format!("cannot inspect {} (run as root)", fd.display())),
+        };
+        for f in rd {
+            let f = match f {
+                Ok(f) => f,
+                Err(err) if gone(&err) => continue,
+                Err(err) => return Err(err).with_context(|| format!("reading {}", fd.display())),
+            };
+            match std::fs::read_link(f.path()) {
+                Ok(t) if t == Path::new("/dev/tpm0") || t == Path::new("/dev/tpmrm0") => {
+                    v.push(pid);
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) if gone(&err) => {}
+                Err(err) => return Err(err).with_context(|| format!("reading {}", f.path().display())),
+            }
         }
     }
     v.sort();
-    v
+    Ok(v)
 }
 
-fn run_probe(probe: &str, dev: &Path) -> Result<Ntfs> {
-    let st = Command::new(probe)
-        .arg("--readonly")
+/// Read-only hibernation check: first 4 bytes of `hiberfil.sys` via `ntfscat`. A missing file is clean.
+fn check_hiberfil(ntfscat: &str, dev: &Path) -> Result<Hiber> {
+    use std::process::Stdio;
+    let mut c = Command::new(ntfscat)
         .arg(dev)
-        .status()
-        .with_context(|| format!("running {probe} --readonly {}", dev.display()))?;
-    Ok(st.code().map(classify_probe).unwrap_or(Ntfs::Error(-1)))
+        .arg("hiberfil.sys")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {ntfscat} {} hiberfil.sys", dev.display()))?;
+    let mut out = c.stdout.take().unwrap();
+    let mut buf = [0u8; 4];
+    let mut n = 0;
+    while n < 4 {
+        match out.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return Err(e).context("reading ntfscat output");
+            }
+        }
+    }
+    if n == 4 {
+        // Enough: stop the (possibly multi-GB) stream.
+        drop(out);
+        let _ = c.kill();
+        let _ = c.wait();
+        return Ok(classify_hiberfil(&buf));
+    }
+    let mut err = String::new();
+    if let Some(mut e) = c.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    let st = c.wait()?;
+    if n == 0 && st.code() == Some(1) && err.contains("Couldn't open inode: No such file or directory") {
+        return Ok(Hiber::Clean); // no hiberfil.sys: hibernation and Fast Startup are off
+    }
+    if !st.success() {
+        bail!("ntfscat {}: {} ({})", dev.display(), err.trim(), st);
+    }
+    Ok(classify_hiberfil(&buf[..n])) // short read -> Unknown
+}
+
+/// Read-only dirty-flag check via `ntfsinfo -m` (it refuses a dirty volume itself, which is an error here too).
+fn check_dirty(ntfsinfo: &str, dev: &Path) -> Result<bool> {
+    let o = Command::new(ntfsinfo)
+        .arg("-m")
+        .arg(dev)
+        .output()
+        .with_context(|| format!("running {ntfsinfo} -m {}", dev.display()))?;
+    if !o.status.success() {
+        bail!("ntfsinfo {}: {} ({})", dev.display(), String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("").trim(), o.status);
+    }
+    parse_volume_flags(&String::from_utf8_lossy(&o.stdout))
 }
 
 /// Run every check (no short-circuit) so the report is complete:
 /// partitions, mounts, ntfs, tpm.
 pub fn preflight_checks(p: &Paths, nvme_pci: &str) -> Vec<Check> {
     let mut cs = vec![];
-    let parts = nvme_partitions(p, nvme_pci).unwrap_or_default();
-    let ntfs = ntfs_partitions(p, &parts);
-    cs.push(if parts.is_empty() {
-        check("partitions", false, format!("no block devices found for NVMe controller {} (cannot verify the disk)", norm_pci(nvme_pci)))
-    } else if ntfs.is_empty() {
-        check("partitions", false, "no NTFS partition on the controller (cannot verify Windows is clean)")
-    } else {
-        let names: Vec<_> = ntfs.iter().map(|x| x.display().to_string()).collect();
-        check("partitions", true, format!("NTFS: {}", names.join(", ")))
+    let found = nvme_partitions(p, nvme_pci).and_then(|parts| ntfs_partitions(p, &parts).map(|n| (parts, n)));
+    let unknown = |e: &anyhow::Error| format!("cannot determine the disk's partitions: {e:#}");
+    cs.push(match &found {
+        Err(e) => check("partitions", false, unknown(e)),
+        Ok((parts, _)) if parts.is_empty() => {
+            check("partitions", false, format!("no block devices found for NVMe controller {} (cannot verify the disk)", norm_pci(nvme_pci)))
+        }
+        Ok((_, ntfs)) if ntfs.is_empty() => check("partitions", false, "no NTFS partition on the controller (cannot verify Windows is clean)"),
+        Ok((_, ntfs)) => {
+            let names: Vec<_> = ntfs.iter().map(|x| x.display().to_string()).collect();
+            check("partitions", true, format!("NTFS: {}", names.join(", ")))
+        }
     });
-    cs.push(match mounted(p, &parts) {
-        Err(e) => check("mounts", false, format!("{e:#}")),
-        Ok(m) if m.is_empty() => check("mounts", true, "nothing on the disk is mounted on the host"),
-        Ok(m) => check("mounts", false, format!("{} is mounted on the host", m.join(", "))),
+    cs.push(match &found {
+        Err(e) => check("mounts", false, unknown(e)),
+        Ok((parts, _)) => match mounted(p, parts) {
+            Err(e) => check("mounts", false, format!("{e:#}")),
+            Ok(m) if m.is_empty() => check("mounts", true, "nothing on the disk is mounted on the host"),
+            Ok(m) => check("mounts", false, format!("{} is mounted on the host", m.join(", "))),
+        },
     });
-    cs.push(if ntfs.is_empty() {
-        check("ntfs", false, "no NTFS partition to probe")
-    } else {
-        let mut bad = vec![];
-        for d in &ntfs {
-            match run_probe(&p.probe, d) {
-                Ok(Ntfs::Clean) => {}
-                Ok(Ntfs::Hibernated) => bad.push(format!("{} is hibernated or in Fast Startup (shut Windows down fully)", d.display())),
-                Ok(Ntfs::Unclean) => bad.push(format!("{} was not cleanly unmounted (unclean; boot Windows and shut down)", d.display())),
-                Ok(Ntfs::Error(n)) => bad.push(format!("{}: ntfs-3g.probe exit {n}", d.display())),
-                Err(e) => bad.push(format!("{e:#}")),
+    cs.push(match &found {
+        Err(e) => check("ntfs", false, unknown(e)),
+        Ok((_, ntfs)) if ntfs.is_empty() => check("ntfs", false, "no NTFS partition to check"),
+        Ok((_, ntfs)) => {
+            let mut bad = vec![];
+            for d in ntfs {
+                let n = d.display();
+                match check_hiberfil(&p.ntfscat, d) {
+                    Ok(Hiber::Clean) => {}
+                    Ok(Hiber::Hibernated) => bad.push(format!("{n} is hibernated or in Fast Startup (shut Windows down fully)")),
+                    Ok(Hiber::Unknown) => bad.push(format!("{n}: unrecognised hiberfil.sys header (cannot tell if hibernated)")),
+                    Err(e) => bad.push(format!("{n}: hibernation check failed: {e:#}")),
+                }
+                match check_dirty(&p.ntfsinfo, d) {
+                    Ok(false) => {}
+                    Ok(true) => bad.push(format!("{n} has the dirty flag set (unclean; boot Windows and shut down)")),
+                    Err(e) => bad.push(format!("{n}: dirty-flag check failed: {e:#}")),
+                }
+            }
+            if bad.is_empty() {
+                check("ntfs", true, "no hibernation, dirty flag clear (ntfscat, ntfsinfo -m; read-only)")
+            } else {
+                check("ntfs", false, bad.join("; "))
             }
         }
-        if bad.is_empty() { check("ntfs", true, "all NTFS partitions clean (ntfs-3g.probe --readonly)") } else { check("ntfs", false, bad.join("; ")) }
     });
-    let t = tpm_holders(p);
-    cs.push(if t.is_empty() {
-        check("tpm", true, "/dev/tpm0 is not open")
-    } else {
-        check("tpm", false, format!("/dev/tpm0 (tpm) is open by pid {}", t.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")))
+    cs.push(match tpm_holders(p) {
+        Err(e) => check("tpm", false, format!("cannot verify /dev/tpm0 is free: {e:#}")),
+        Ok(t) if t.is_empty() => check("tpm", true, "/dev/tpm0 is not open"),
+        Ok(t) => check("tpm", false, format!("/dev/tpm0 (tpm) is open by pid {}", t.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))),
     });
     cs
 }
@@ -223,10 +344,6 @@ pub fn preflight_with(p: &Paths, nvme_pci: &str) -> Result<()> {
         Some(c) => bail!("{}: {}", c.name, c.detail),
         None => Ok(()),
     }
-}
-
-pub fn preflight(nvme_pci: &str) -> Result<()> {
-    preflight_with(&Paths::default(), nvme_pci)
 }
 
 // ---- vfio binding ----
@@ -309,13 +426,6 @@ pub fn unbind_vfio_with(ops: &dyn PciOps, pci: &str) -> Result<()> {
     ops.probe(&pci)
 }
 
-pub fn bind_vfio(pci: &str) -> Result<()> {
-    bind_vfio_with(&SysfsPci::real(), pci)
-}
-pub fn unbind_vfio(pci: &str) -> Result<()> {
-    unbind_vfio_with(&SysfsPci::real(), pci)
-}
-
 /// Bind every device in order; if one fails, restore it and roll the earlier ones back in
 /// reverse order, then return the error.
 pub fn bind_all(ops: &dyn PciOps, devs: &[String]) -> Result<Vec<String>> {
@@ -380,17 +490,20 @@ fn expand(root: &Path, pattern: &str) -> Vec<PathBuf> {
     cur
 }
 
-fn walk(dir: &Path, root: &Path, out: &mut Map<String, Value>) -> Result<()> {
+/// Read buffer size for hashing.
+const HASH_BUF: usize = 1 << 20;
+
+fn walk(dir: &Path, root: &Path, out: &mut Map<String, Value>, buf: &mut [u8]) -> Result<()> {
     for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let e = e?;
         let ft = e.file_type()?;
         if ft.is_dir() {
-            walk(&e.path(), root, out)?;
+            walk(&e.path(), root, out, buf)?;
         } else if ft.is_file() {
             let mut f = std::fs::File::open(e.path()).with_context(|| format!("opening {}", e.path().display()))?;
-            let (mut h, mut size, mut buf) = (Sha256::new(), 0u64, vec![0u8; 1 << 20]);
+            let (mut h, mut size) = (Sha256::new(), 0u64);
             loop {
-                let n = f.read(&mut buf)?;
+                let n = f.read(buf)?;
                 if n == 0 {
                     break;
                 }
@@ -408,10 +521,11 @@ fn walk(dir: &Path, root: &Path, out: &mut Map<String, Value>) -> Result<()> {
 /// `{relpath: {size, sha256}}` (sorted) for the shader caches under a Windows root. Read-only.
 pub fn cache_hash(root: &Path) -> Result<Value> {
     let mut out = Map::new();
+    let mut buf = vec![0u8; HASH_BUF];
     for pat in CACHE_DIRS {
         for d in expand(root, pat) {
             if d.is_dir() {
-                walk(&d, root, &mut out)?;
+                walk(&d, root, &mut out, &mut buf)?;
             }
         }
     }
@@ -434,6 +548,8 @@ mod tests {
     /// Fake sysfs+dev tree for an NVMe controller with p1 (EFI, FAT), p3 (NTFS), p4 (not NTFS).
     fn fake_disk(root: &Path) -> Paths {
         let ns = root.join(format!("sys/bus/pci/devices/{PCI}/nvme/nvme0/nvme0n1"));
+        fs::create_dir_all(&ns).unwrap();
+        fs::write(ns.join("dev"), "259:0\n").unwrap();
         for (p, mm) in [("nvme0n1p1", "259:1"), ("nvme0n1p3", "259:3"), ("nvme0n1p4", "259:4")] {
             fs::create_dir_all(ns.join(p)).unwrap();
             fs::write(ns.join(p).join("dev"), format!("{mm}\n")).unwrap();
@@ -446,31 +562,61 @@ mod tests {
         fs::write(root.join("dev/nvme0n1p1"), fat).unwrap();
         fs::write(root.join("dev/nvme0n1p3"), ntfs).unwrap();
         fs::write(root.join("dev/nvme0n1p4"), vec![0u8; 512]).unwrap();
+        fs::write(root.join("dev/nvme0n1"), vec![0u8; 512]).unwrap();
         fs::create_dir_all(root.join("proc/self")).unwrap();
         fs::write(root.join("proc/self/mountinfo"), "").unwrap();
         Paths {
             sysfs: root.join("sys"),
             dev: root.join("dev"),
             proc: root.join("proc"),
-            probe: "true".into(),
+            ntfscat: script(root, "ntfscat", "if [ -f \"$0.out\" ]; then cat \"$0.out\"; else echo \"ERROR: Couldn't open inode: No such file or directory\" >&2; exit 1; fi"),
+            ntfsinfo: script(root, "ntfsinfo", "[ \"$1\" = -m ] || exit 99; printf 'Volume Information \\n\\tVolume Flags: %s\\n' \"$(cat \"$0.flags\")\""),
         }
     }
 
-    fn fake_probe(root: &Path, code: i32) -> String {
-        let p = root.join("probe.sh");
-        fs::write(&p, format!("#!/bin/sh\n[ \"$1\" = --readonly ] || exit 99\nexit {code}\n")).unwrap();
+    fn script(root: &Path, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let p = root.join("bin").join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("bin").join(format!("{name}.flags")), "0x0000").unwrap();
+        fs::write(root.join("bin").join(format!("{name}.out")), [0u8; 4096]).unwrap();
         p.to_string_lossy().into_owned()
+    }
+    fn set_hiber(root: &Path, bytes: &[u8]) {
+        fs::write(root.join("bin/ntfscat.out"), bytes).unwrap();
+    }
+    fn set_flags(root: &Path, f: &str) {
+        fs::write(root.join("bin/ntfsinfo.flags"), f).unwrap();
     }
 
     #[test]
-    fn probe_codes() {
-        assert_eq!(classify_probe(0), Ntfs::Clean);
-        assert_eq!(classify_probe(14), Ntfs::Hibernated);
-        assert_eq!(classify_probe(15), Ntfs::Unclean);
-        assert_eq!(classify_probe(13), Ntfs::Error(13));
-        assert_eq!(classify_probe(16), Ntfs::Error(16));
+    fn hiberfil_signatures() {
+        for sig in ["hibr", "HIBR", "wake", "WAKE", "RSTR", "rstr"] {
+            assert_eq!(classify_hiberfil(sig.as_bytes()), Hiber::Hibernated, "{sig}");
+        }
+        assert_eq!(classify_hiberfil(&[0, 0, 0, 0]), Hiber::Clean);
+        assert_eq!(classify_hiberfil(b"abcd"), Hiber::Unknown);
+        assert_eq!(classify_hiberfil(&[0, 0, 0, 1]), Hiber::Unknown);
+        // short reads never count as clean
+        assert_eq!(classify_hiberfil(&[0, 0]), Hiber::Unknown);
+        assert_eq!(classify_hiberfil(b"hib"), Hiber::Unknown);
+        assert_eq!(classify_hiberfil(&[]), Hiber::Unknown);
+    }
+
+    // Lines captured from real `ntfsinfo -m` / `ntfsinfo -f -m` on a mkntfs image (ntfs-3g 2026.9.18).
+    const INFO_CLEAN: &str = "Volume Information \n\tName of device: a.img\n\tDevice state: 3\n\tVolume Name: \n\tVolume State: 91\n\tVolume Flags: 0x0000\n\tVolume Version: 3.1\n";
+    const INFO_DIRTY: &str = "WARNING: Dirty volume mount was forced by the 'force' mount option.\nVolume Information \n\tName of device: d.img\n\tDevice state: 3\n\tVolume Name: \n\tVolume State: 91\n\tVolume Flags: 0x0001 DIRTY\n\tVolume Version: 3.1\n";
+
+    #[test]
+    fn volume_flags_parsing() {
+        assert!(!parse_volume_flags(INFO_CLEAN).unwrap());
+        assert!(parse_volume_flags(INFO_DIRTY).unwrap());
+        assert!(parse_volume_flags("\tVolume Flags: 0x0001\n").unwrap());
+        assert!(parse_volume_flags("\tVolume Flags: 0x0081 DIRTY\n").unwrap());
+        assert!(parse_volume_flags("").is_err());
+        assert!(parse_volume_flags("\tVolume Flags: banana\n").is_err());
     }
 
     #[test]
@@ -478,8 +624,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = fake_disk(d.path());
         let parts = nvme_partitions(&p, PCI).unwrap();
-        assert_eq!(parts.len(), 3);
-        let ntfs = ntfs_partitions(&p, &parts);
+        assert_eq!(parts.len(), 4);
+        let ntfs = ntfs_partitions(&p, &parts).unwrap();
         assert_eq!(ntfs, vec![d.path().join("dev/nvme0n1p3")]);
         assert!(nvme_partitions(&p, "0000:09:00.0").unwrap().is_empty());
     }
@@ -493,8 +639,7 @@ mod tests {
     #[test]
     fn mounted_partition_refuses() {
         let d = tempfile::tempdir().unwrap();
-        let mut p = fake_disk(d.path());
-        p.probe = fake_probe(d.path(), 0);
+        let p = fake_disk(d.path());
         fs::write(
             d.path().join("proc/self/mountinfo"),
             "36 1 259:3 / /mnt/win rw,relatime shared:1 - ntfs3 /dev/nvme0n1p3 rw\n\
@@ -512,23 +657,50 @@ mod tests {
     }
 
     #[test]
-    fn probe_not_clean_refuses() {
+    fn hibernated_or_dirty_refuses() {
         let d = tempfile::tempdir().unwrap();
         let mut p = fake_disk(d.path());
-        for (code, word) in [(14, "hibernated"), (15, "unclean"), (13, "13")] {
-            p.probe = fake_probe(d.path(), code);
+        let orig = p.clone();
+        preflight_with(&p, PCI).unwrap();
+        for (sig, word) in [(&b"hibr"[..], "hibernated"), (b"WAKE", "hibernated"), (b"RSTR", "Fast Startup"), (b"zzzz", "unrecognised"), (b"ab", "unrecognised")] {
+            set_hiber(d.path(), sig);
             let e = preflight_with(&p, PCI).unwrap_err().to_string();
-            assert!(e.contains(word), "{code}: {e}");
+            assert!(e.contains(word), "{sig:?}: {e}");
         }
-        p.probe = "/nonexistent/ntfs-3g.probe".into();
+        set_hiber(d.path(), &[0u8; 4096]);
+        set_flags(d.path(), "0x0001 DIRTY");
+        let e = preflight_with(&p, PCI).unwrap_err().to_string();
+        assert!(e.contains("dirty"), "{e}");
+        set_flags(d.path(), "0x0000");
+        preflight_with(&p, PCI).unwrap();
+        // missing hiberfil.sys is clean
+        fs::remove_file(d.path().join("bin/ntfscat.out")).unwrap();
+        preflight_with(&p, PCI).unwrap();
+        // tool failure / missing tool fails closed
+        p.ntfsinfo = "/nonexistent/ntfsinfo".into();
+        assert!(preflight_with(&p, PCI).unwrap_err().to_string().contains("dirty-flag check failed"));
+        p.ntfsinfo = "false".into();
         assert!(preflight_with(&p, PCI).is_err());
+        p.ntfsinfo = orig.ntfsinfo.clone();
+        p.ntfscat = "false".into();
+        assert!(preflight_with(&p, PCI).unwrap_err().to_string().contains("hibernation check failed"));
+    }
+
+    #[test]
+    fn large_hiberfil_is_not_read_fully() {
+        let d = tempfile::tempdir().unwrap();
+        let mut p = fake_disk(d.path());
+        p.ntfscat = script(d.path(), "cat2", "printf hibr; exec yes");
+        let t = std::time::Instant::now();
+        let e = preflight_with(&p, PCI).unwrap_err().to_string();
+        assert!(e.contains("hibernated"), "{e}");
+        assert!(t.elapsed().as_secs() < 10, "should kill ntfscat after 4 bytes");
     }
 
     #[test]
     fn no_ntfs_or_missing_controller_refuses() {
         let d = tempfile::tempdir().unwrap();
-        let mut p = fake_disk(d.path());
-        p.probe = fake_probe(d.path(), 0);
+        let p = fake_disk(d.path());
         assert!(preflight_with(&p, "0000:09:00.0").is_err());
         fs::write(d.path().join("dev/nvme0n1p3"), vec![0u8; 512]).unwrap();
         assert!(preflight_with(&p, PCI).unwrap_err().to_string().contains("NTFS"));
@@ -537,8 +709,7 @@ mod tests {
     #[test]
     fn tpm_open_refuses_but_not_ourselves() {
         let d = tempfile::tempdir().unwrap();
-        let mut p = fake_disk(d.path());
-        p.probe = fake_probe(d.path(), 0);
+        let p = fake_disk(d.path());
         let me = std::process::id();
         let other = me + 1;
         for pid in [me, other] {
@@ -553,10 +724,52 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_proc_entry_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_disk(d.path());
+        // `fd` is a plain file: read_dir fails with ENOTDIR (not ENOENT), independent of uid.
+        fs::create_dir_all(d.path().join("proc/99999999")).unwrap();
+        fs::write(d.path().join("proc/99999999/fd"), "").unwrap();
+        let cs = preflight_checks(&p, PCI);
+        let t = cs.iter().find(|c| c.name == "tpm").unwrap();
+        assert!(!t.ok && t.detail.contains("cannot verify"), "{t:?}");
+        // an exited pid (no fd dir at all) is fine
+        fs::remove_file(d.path().join("proc/99999999/fd")).unwrap();
+        preflight_with(&p, PCI).unwrap();
+    }
+
+    #[test]
+    fn unreadable_device_fails_partitions() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_disk(d.path());
+        // a directory opens read-only but cannot be read (EISDIR), like an EIO/EACCES device
+        fs::remove_file(d.path().join("dev/nvme0n1p4")).unwrap();
+        fs::create_dir(d.path().join("dev/nvme0n1p4")).unwrap();
+        let cs = preflight_checks(&p, PCI);
+        assert!(!cs[0].ok && cs[0].detail.contains("nvme0n1p4"), "{:?}", cs[0]);
+        assert!(!cs[1].ok && !cs[2].ok);
+        // a missing node for a partition of the controller also fails
+        fs::remove_dir(d.path().join("dev/nvme0n1p4")).unwrap();
+        assert!(!preflight_checks(&p, PCI)[0].ok);
+    }
+
+    #[test]
+    fn partition_without_dev_file_fails_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_disk(d.path());
+        let ns = d.path().join(format!("sys/bus/pci/devices/{PCI}/nvme/nvme0/nvme0n1"));
+        fs::create_dir_all(ns.join("nvme0n1p5")).unwrap(); // no `dev` file
+        assert!(nvme_partitions(&p, PCI).is_err());
+        let cs = preflight_checks(&p, PCI);
+        assert!(!cs[0].ok && cs[0].detail.contains("nvme0n1p5"), "{:?}", cs[0]);
+        assert!(preflight_with(&p, PCI).is_err());
+    }
+
+    #[test]
     fn checks_report_lists_all() {
         let d = tempfile::tempdir().unwrap();
-        let mut p = fake_disk(d.path());
-        p.probe = fake_probe(d.path(), 15);
+        let p = fake_disk(d.path());
+        set_flags(d.path(), "0x0001 DIRTY");
         fs::write(d.path().join("proc/self/mountinfo"), "36 1 259:3 / /m rw - ntfs3 /dev/nvme0n1p3 rw\n").unwrap();
         let cs = preflight_checks(&p, PCI);
         let names: Vec<_> = cs.iter().map(|c| c.name.as_str()).collect();
@@ -672,6 +885,50 @@ mod tests {
         assert_eq!(f.drv("0000:01:00.0").as_deref(), Some("nvme"), "NVMe must return to nvme");
         assert_eq!(f.drv("0000:05:00.0").as_deref(), Some("iwlwifi"), "failed device restored too");
         assert_eq!(f.state.borrow()["0000:01:00.0"].1, None, "override cleared");
+    }
+
+    /// Real ntfsprogs on real NTFS images (made with mkntfs/ntfscp/ntfsfix in a tempdir; never a device).
+    /// Skipped when the tools are not on PATH.
+    #[test]
+    fn real_tools_on_images() {
+        let have = |t: &str| Command::new(t).arg("--version").output().is_ok();
+        if !["mkntfs", "ntfscp", "ntfsfix", "ntfscat", "ntfsinfo"].iter().all(|t| have(t)) {
+            eprintln!("SKIP real_tools_on_images: ntfsprogs not on PATH");
+            return;
+        }
+        let run = |c: &str, a: &[&str]| {
+            let o = Command::new(c).args(a).output().unwrap();
+            assert!(o.status.success(), "{c} {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let d = tempfile::tempdir().unwrap();
+        let mut p = fake_disk(d.path());
+        p.ntfscat = "ntfscat".into();
+        p.ntfsinfo = "ntfsinfo".into();
+        let img = d.path().join("dev/nvme0n1p3");
+        let fresh = |img: &Path| {
+            let f = fs::File::create(img).unwrap();
+            f.set_len(16 << 20).unwrap();
+            run("mkntfs", &["-F", "-f", "-q", img.to_str().unwrap()]);
+        };
+        let put = |img: &Path, bytes: &[u8]| {
+            let src = img.with_extension("src");
+            fs::write(&src, bytes).unwrap();
+            run("ntfscp", &["-f", img.to_str().unwrap(), src.to_str().unwrap(), "hiberfil.sys"]);
+        };
+        fresh(&img);
+        preflight_with(&p, PCI).expect("fresh volume, no hiberfil.sys");
+        put(&img, &[0u8; 8192]);
+        preflight_with(&p, PCI).expect("zeroed hiberfil.sys");
+        fresh(&img);
+        put(&img, b"hibrXXXXXXXXXXXX");
+        assert!(preflight_with(&p, PCI).unwrap_err().to_string().contains("hibernated"));
+        fresh(&img);
+        put(&img, b"WAKEXXXXXXXXXXXX");
+        assert!(preflight_with(&p, PCI).unwrap_err().to_string().contains("hibernated"));
+        fresh(&img);
+        run("ntfsfix", &[img.to_str().unwrap()]); // schedules a check: sets the dirty flag
+        let e = preflight_with(&p, PCI).unwrap_err().to_string();
+        assert!(e.contains("dirty"), "{e}");
     }
 
     // ---- cache-hash ----
