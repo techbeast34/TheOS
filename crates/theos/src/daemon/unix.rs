@@ -1,6 +1,6 @@
 //! The bus: JSON-lines requests over a Unix socket.
 //!
-//! Ops: emit, subscribe, ask, answer, history, state, pause, resume.
+//! Ops: emit, subscribe, ask, answer, history, state, pause, resume, toggle, human_input.
 
 use super::Hub;
 use crate::event::Event;
@@ -112,6 +112,12 @@ async fn handle(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 let idle = if last == 0 { None } else { Some(super::humaninput::now_ms().saturating_sub(last)) };
                 json!({"ok": true, "idle_ms": idle})
             }
+            // A relay (theos-usbrelay) saw a human type on a device it owns.
+            "human_input" => {
+                let source = req.get("source").and_then(|v| v.as_str()).unwrap_or("unknown");
+                super::humaninput::note_human(&hub, source);
+                json!({"ok": true})
+            }
             // Read-only on purpose: only a human (cockpit button) sets presence.
             "presence" => {
                 let mut p = hub.presence();
@@ -167,5 +173,27 @@ async fn stream_events(hub: Arc<Hub>, mut w: tokio::net::unix::OwnedWriteHalf, k
                 write(&mut w, &json!({"kind": "telemetry", "data": *t})).await?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn human_input_op_updates_last_human() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().to_path_buf());
+        let (a, b) = UnixStream::pair().unwrap();
+        let h = tokio::spawn(handle(hub.clone(), b));
+        let (r, mut w) = a.into_split();
+        w.write_all(b"{\"op\":\"human_input\",\"source\":\"usbrelay:kbd\"}\n").await.unwrap();
+        let mut line = String::new();
+        BufReader::new(r).read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"ok\":true"), "{line}");
+        assert!(hub.last_human_ms.load(Ordering::Relaxed) > 0);
+        drop(w);
+        let _ = h.await;
     }
 }
