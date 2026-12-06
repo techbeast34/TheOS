@@ -1,0 +1,9 @@
+[package]
+name = "theos-usbrelay"
+version = "0.1.0"
+edition = "2021"
+description = "TheOS: usbredir relay between QEMU and usbredirserver that filters one key chord"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
