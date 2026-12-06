@@ -32,7 +32,7 @@ GPU and every monitor belong to Windows while the VM runs.
   - shows Claude's terminal, the HANDS action log, vitals and a pause button;
   - gives Claude eyes in Windows (screenshots and the UI Automation tree);
   - always shows a visible "Claude is looking" indicator.
-- Claude can drive the VM with synthetic input, under the same human-input lockout as on
+- Claude can drive the VM through the human's own relayed keyboard and mouse, under the same human-input lockout as on
   Linux.
 
 ## Non-goals
@@ -124,8 +124,7 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
   - vfio-pci for the GPU, with `x-pci-sub-vendor-id` and `x-pci-sub-device-id` set to the
     real values, so the cache keys match;
   - vfio-pci for the NVMe;
-  - `usb-redir` chardevs, one per relayed device;
-  - `usb-kbd` and `usb-tablet` for Claude's input;
+  - `usb-redir` chardevs, one per relayed device (Claude's input rides on these too);
   - virtio-net on a host-only bridge for the Bridge app;
   - a second virtio-net (or bridged NIC) for internet.
 - **Pause key:** the VM runs as a system service, not in Claude's process tree. Super+Escape
@@ -158,12 +157,26 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
   applies to Claude, not to the owner's GG.
 - **Latency target:** under 0.5 ms added at 1 kHz. Measure it.
 
-### 4. Claude's input into the VM
+### 4. Claude's input into the VM: through the human's own devices (owner, 12-06)
 
-- `theos input --vm …` maps to QMP `input-send-event` on the `usb-kbd` and `usb-tablet`
-  devices (absolute coordinates). No custom driver.
-- It refuses during the human lockout, and while a game on the owner's online list is in the
-  foreground (ask first, same as the memory rule).
+Malware may analyse input devices, so Claude's input must use the **same devices and
+drivers as the human's keyboard and mouse**. There is no synthetic or QEMU input device.
+
+- Each relay instance (the keyboard and the mouse) takes injection commands on a control
+  socket. It writes them as extra interrupt-IN reports on the real device's own endpoint,
+  encoded in that device's report layout.
+- **Keyboard:** each report sent is the human's currently held keys plus Claude's keys, so
+  modifiers the human holds stay correct.
+- **Mouse:** reports are relative, using the device's own X/Y fields. Claude's buttons are
+  OR'ed with the human's held buttons.
+- **Timing:** human-like timing with jitter, at the device's own report cadence.
+- **Absolute positioning:** the XM2 is a relative mouse, and Windows pointer acceleration
+  bends relative moves. `theos input --vm click X Y` therefore runs a closed loop: read the
+  cursor position from the Bridge (`GetCursorPos`), move by the delta, re-read, correct
+  (at most 5 iterations), then click.
+- The pause chord can't be injected.
+- Injection refuses during the human lockout and while a game on the owner's online list
+  is in the foreground (ask first, as with the memory rule).
 
 ### 5. TheOS Bridge (Windows app, Rust, WebView2)
 
@@ -201,7 +214,7 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
 | ACPI OEM ids BOCHS/BXPC | `-machine q35,x-oem-id=…,x-oem-table-id=…` set to the host's values from `/sys/firmware/acpi/tables` |
 | OVMF FirmwareVendor "EDK II", boot logo, strings | OVMF built in Nix with patched vendor strings |
 | Red Hat PCI ids (1b36/1af4): qemu-xhci, virtio, pcie-root-port | `nec-usb-xhci`, `e1000e` NIC with a MAC under a real vendor OUI, `ioh3420` root ports; no virtio devices |
-| QEMU USB `usb-kbd`/`usb-tablet` ("QEMU" strings) | removed; Claude's input goes through the relay instead, as extra reports on a relayed device or a cloned HID device |
+| QEMU USB `usb-kbd`/`usb-tablet` ("QEMU" strings) | never present (stealth on or off); Claude's input is injected into the relayed real devices' report streams (see 4) |
 | Bridge app and virtio-serial | the Bridge talks over the e1000e host-only link and installs under a neutral name |
 | Disk and GPU | real (vfio), already undetectable |
 | Intel Q35 chipset on an AMD CPU | **remains**; QEMU has no AMD chipset model. Documented |
@@ -260,7 +273,8 @@ touching any online game.
 ## Owner decisions and open items
 
 - Decided: approach A; full GG read/write including firmware; Claude may drive the VM; 24 GB
-  RAM; TPM passthrough; stealth (12-06).
+  RAM; TPM passthrough; stealth (12-06). Claude's input is injected through the human's own
+  devices and drivers, with no synthetic device (12-06).
 - **Cockpit location in VM mode: both (owner, 12-06).**
   - The Bridge always carries the cockpit.
   - When a monitor is connected to an iGPU (motherboard) port, Hyprland on the iGPU shows the

@@ -11,8 +11,8 @@ TheOS. The cockpit and Claude's eyes and hands reach Windows through a Bridge ap
   hugepages, and runs plain QEMU under systemd. Its argv comes from a pure, tested Rust
   generator (`theos vm args`).
 - `theos-usbrelay` is a new crate. It sits between QEMU's `usb-redir` socket and
-  `usbredirserver`, which owns the real device. It filters only the pause chord, and it also
-  serves one synthetic HID device for Claude's input.
+  `usbredirect`, which owns the real device. It filters only the pause chord, and it injects
+  Claude's input into the real devices' own report streams (no synthetic device).
 - theosd gets a key-checked listener on the host-only link. The Windows Bridge (Rust, wry/
   WebView2) loads the existing cockpit page from it, and answers screenshot and
   UI-Automation requests.
@@ -243,37 +243,59 @@ Behaviour:
 
 ## Milestone 2: VM mode
 
-### Task 5: Synthetic HID device for Claude's input
+### Task 5: Injection into the relayed device streams (replaces the synthetic device, owner 12-06)
 
 **Files:**
-- Create: `crates/theos-usbrelay/src/synth.rs`
-- Modify: `crates/theos-usbrelay/src/main.rs` (`--synthetic --vid --pid --manufacturer --product --control /run/theos/usbrelay/synth.ctl`)
-- Test: `synth.rs`
+- Modify: `crates/theos-usbrelay/src/hid.rs` (encoders, mouse layout),
+  `crates/theos-usbrelay/src/relay.rs` (injector), `crates/theos-usbrelay/src/main.rs`
+  (`--control`)
+- Create: `crates/theos-usbrelay/src/inject.rs` (control protocol, timing)
+- Test: the same files
 
 **Interfaces:**
-- Consumes: Task 1 proto; Task 2 `parse_report_descriptor` (the self-check).
+- Consumes: Task 2's `KbdLayout`/`pressed`; Task 3's `relay()`/`Filter`; Task 4's daemon.
 - Produces:
-  - a usbredir **device side**: answers hello, sends `device_connect`, `interface_info` and
-    `ep_info`; answers GET_DESCRIPTOR (device, config, string, HID report) and
-    SET_IDLE/SET_PROTOCOL on control packets.
-  - Composite: interface 0 is a keyboard (report id 1, boot layout). Interface 1 is an
-    absolute pointer (report id 2: buttons u8, x u16, y u16, range 0–32767; wheel i8).
-  - Control socket, JSON lines:
-    - `{"key":"ctrl+l"}`
-    - `{"type":"text"}`
-    - `{"move":[x,y],"screen":[w,h]}`
-    - `{"click":"left"}`
+  - `hid::encode(layout: &KbdLayout, keys: &BTreeSet<u8>) -> Result<Vec<u8>>` (the inverse of
+    `pressed`; errors when an array field overflows);
+  - `hid::MouseLayout` and `hid::parse_mouse_layouts(desc) -> Vec<MouseLayout>` (button
+    bitmap, relative X/Y with size and logical range, wheel);
+  - `hid::encode_mouse(l, buttons: u8, dx: i32, dy: i32, wheel: i8) -> Vec<u8>` (clamped to
+    the logical range);
+  - `relay()` takes an `mpsc::Receiver<Inject>`. Injected reports go QEMU-bound on the real
+    device's endpoint. A keyboard report is the human's held set for that (ep, rid) **plus**
+    Claude's keys. Mouse buttons are OR'ed with the human's held buttons. Larger moves are
+    split into steps within the logical range.
+  - Control socket `--control /run/theos/usbrelay/<name>.ctl`, JSON lines, each answered
+    `{"ok":true}` or `{"ok":false,"error":…}`:
+    - `{"keys":["ctrl","l"]}` (a chord: press in order, release in reverse)
+    - `{"text":"…"}`
+    - `{"move":[dx,dy]}`
+    - `{"button":"left","action":"click|down|up"}`
     - `{"scroll":n}`
-- Default VID/PID/strings come from theos-local. They aren't QEMU's.
+  - Timing: key hold 40–90 ms and inter-key gap 70–160 ms, uniform jitter (seedable for
+    tests). Mouse steps go at the device's `bInterval`.
+  - Refusals:
+    - an injected set containing a PAUSE chord;
+    - a device with no matching layout (for example a bootloader): "not injectable".
+- Verify in QEMU's `hw/usb/redirect.c` (`nix build nixpkgs#qemu.src`) how the usbredir
+  packet id of device-to-QEMU interrupt packets is used while interrupt receiving is on.
+  Pick the injected packet's id so that QEMU accepts it, and write down the evidence.
 
 - [ ] **Step 1: Write the failing tests**
-  - `descriptor_selfcheck`: `parse_report_descriptor(SYNTH_REPORT_DESC)` finds the keyboard
-    layout.
-  - `abs_scaling`: `(1280,720)` on `(2560,1440)` encodes x = y = 16384 (±1).
-  - `text_expands_to_press_release_pairs`.
-  - `get_descriptor_device_answers_18_bytes`.
+  - `encode_inverts_pressed` (boot and NKRO fixtures).
+  - `encode_overflow_errors` (7 keys on a 6-key array).
+  - `xm2_mouse_layout` (the XM2 fixture: 8 buttons, X/Y 16-bit relative, −32767..32767,
+    wheel).
+  - `injected_key_merges_human_shift`: the human holds Shift, Claude sends `a`, and QEMU sees
+    Shift+A then Shift alone.
+  - `injected_reports_use_device_endpoint`.
+  - `pause_chord_injection_refused`.
+  - `large_move_is_split`.
+  - `mouse_button_or_human`.
+  - `text_timing_within_bounds` (seeded, paused time).
+  - `bootloader_not_injectable`.
 - [ ] **Step 2:** Run. Expect FAIL. **Step 3:** Implement. **Step 4:** Run. Expect PASS.
-- [ ] **Step 5:** Commit: "usbrelay: synthetic HID device for Claude's VM input".
+- [ ] **Step 5:** Commit: "usbrelay: inject Claude's input into the real devices' streams".
 
 ### Task 6: QEMU argv generator `theos vm args`
 
@@ -285,7 +307,7 @@ Behaviour:
 
 **Interfaces:**
 - Produces:
-  - `pub struct VmConfig { gpu: Vec<PciDev{addr, sub_vendor, sub_device}>, nvme: String, mem_gib: u32 /*24*/, vcpus: Vec<u32>, usb: Vec<RelayDev{name, sock}>, synth_sock: String, nic_mac: String, lan_bridge: String, bridge_if: String, ovmf_code: String, ovmf_vars: String, stealth: bool }`,
+  - `pub struct VmConfig { gpu: Vec<PciDev{addr, sub_vendor, sub_device}>, nvme: String, mem_gib: u32 /*24*/, vcpus: Vec<u32>, usb: Vec<RelayDev{name, sock}>, nic_mac: String, lan_bridge: String, bridge_if: String, ovmf_code: String, ovmf_vars: String, stealth: bool }`,
     loaded from `/etc/theos/vm-windows.json` (written by Task 8's module)
   - `pub fn qemu_args(c: &VmConfig, smbios: &Path, acpi_ids: Option<(String,String)>) -> Vec<String>`
   - `pub fn host_acpi_ids(facp: &[u8]) -> (String /*OEMID bytes 10..16*/, String /*OEM table id 16..24*/)`
@@ -298,8 +320,10 @@ Behaviour:
   - `smbios_file`: `-smbios file=<path>`.
   - `stealth_cpu`: with stealth, `-cpu host,-hypervisor,kvm=off,topoext=on` and no `hv_`
     substring anywhere; without stealth, it has `hv_time`, `hv_stimer` and `hv_relaxed`.
-  - `stealth_devices`: stealth argv has no `virtio`, no `qemu-xhci`, no `usb-kbd`, no
-    `usb-tablet` and no `pcie-root-port`; it has `nec-usb-xhci`, `e1000e` and `ioh3420`.
+  - `stealth_devices`: stealth argv has no `virtio`, no `qemu-xhci` and no `pcie-root-port`;
+    it has `nec-usb-xhci`, `e1000e` and `ioh3420`.
+  - `no_qemu_input_devices`: no `usb-kbd`, `usb-tablet` or `usb-mouse` with stealth on or
+    off.
   - `stealth_acpi_ids`: `-machine q35,…,x-oem-id=ALASKA,x-oem-table-id=A M I` when
     `acpi_ids` is given.
   - `acpi.rs`: `host_acpi_ids` on a 36-byte fixture header returns the id strings.
@@ -346,13 +370,15 @@ Behaviour:
 - Options under `theos.vm.windows`:
   - `enable`, `stealth` (default `true`), `memGiB` (24), `vcpus` (list);
   - `gpu` (list of `{addr, ids, subVendor, subDevice}`), `nvme` (addr);
-  - `usb` (attrs name → port path), `synth` (`{vid,pid,manufacturer,product}`), `nicMac`.
+  - `usb` (attrs name → port path), `nicMac`.
 - Writes `/etc/theos/vm-windows.json` (Task 6's `VmConfig`).
 - `specialisation.windows-vm.configuration`:
   - kernel params `amd_iommu=on iommu=pt vfio-pci.ids=<gpu ids> default_hugepagesz=1G hugepagesz=1G hugepages=24`;
   - `boot.blacklistedKernelModules = ["nvidia" "nvidia_drm" "nvidia_modeset" "nvidia_uvm" "nouveau" "nova_core"]`;
   - Hyprland on amdgpu;
-  - `theos-usbrelay@<name>` units (`Restart=always`) plus `theos-usbrelay-synth`;
+  - `theos-usbrelay@<name>` units: `Restart=always`, `--control /run/theos/usbrelay/<name>.ctl`,
+    `StateDirectory=theos/usbrelay`, `KillMode=control-group`,
+    `ExecStopPost=theos-usbrelay release --port <port>`;
   - a host-only bridge `theosbr0` at 10.77.0.1/30 with no forwarding;
   - `theos-vm-windows.service`:
     - `ExecStartPre=theos vm preflight` and `theos vm bind`;
@@ -437,8 +463,8 @@ Nothing is coded here. Every step needs a human present.
 
 **Interfaces:**
 - Produces:
-  - `enum EyesReq { Shot { scale: f32 }, UiTree { max_depth: u32 }, Invoke { path: String, action: String } }`
-  - `enum EyesResp { Png(Vec<u8>), Tree(serde_json::Value), Ok, Err(String) }`
+  - `enum EyesReq { Shot { scale: f32 }, UiTree { max_depth: u32 }, Invoke { path: String, action: String }, Cursor }`
+  - `enum EyesResp { Png(Vec<u8>), Tree(serde_json::Value), Cursor { x: i32, y: i32 }, Ok, Err(String) }`
 
   Both are JSON over `/eyes`; PNG bytes are base64.
 - Window: wry loads `https://10.77.0.1:7443/bridge` with the key, and pins the cert
@@ -470,21 +496,26 @@ Nothing is coded here. Every step needs a human present.
 - Test: `desktop.rs`, `bridge.rs`
 
 **Interfaces:**
-- Consumes: Task 5's control socket; Task 11's `EyesReq` and `EyesResp`.
+- Consumes: Task 5's control sockets (keyboard relay and mouse relay; which relay is which
+  comes from `/etc/theos/vm-windows.json` roles); Task 11's `EyesReq`/`EyesResp`, including
+  `Cursor`.
 - Produces:
   - `theos vm shot [-s 0.5]` writes a PNG and prints `{"path":…}`;
   - `theos vm ui [--depth N]`;
   - `theos vm invoke PATH ACTION`;
-  - `theos input --vm click X Y | type TEXT | key K | scroll N` writes to `synth.ctl`. It
-    applies the same 3 s human-input lockout (now fed by the relay) and emits `act.input`.
+  - `theos input --vm key K | type TEXT | scroll N` sends to the keyboard or mouse relay.
+  - `theos input --vm click X Y` (and `move X Y`) runs a closed loop: read the cursor (Bridge
+    `Cursor`), send `{"move":[dx,dy]}`, re-read, at most 5 iterations until within 1 px,
+    then click.
+  - All of these apply the 3 s human-input lockout (fed by the relay) and emit `act.input`.
   - `theos vm dump` runs QMP `dump-guest-memory` (ELF) into `/var/lib/theos/vm/dumps/<ts>.elf`;
     `theos vm pcap [--secs N]` runs tcpdump on the VM's tap into the same folder. Both are
     live-sample capture from outside the guest (spec: Stealth).
 
 - [ ] **Step 1: Write the failing tests**
   - `vm_input_refuses_during_lockout`: `last_human_ms` = now gives an error.
-  - `vm_click_writes_move_then_click`: the control socket receives the move then the click
-    JSON.
+  - `vm_click_closed_loop`: a fake cursor source with 1.5× acceleration converges within 5
+    iterations, then sends the click.
   - `shot_without_bridge_errors`: "Bridge not connected".
   - `dump_sends_qmp_command`: a fake QMP unix socket receives `dump-guest-memory` with
     `paging:false` and the path.
