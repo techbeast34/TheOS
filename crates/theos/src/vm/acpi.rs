@@ -10,6 +10,36 @@ pub fn host_acpi_ids(facp: &[u8]) -> (String, String) {
     (field(10, 16), field(16, 24))
 }
 
+/// Split the raw SMBIOS structure table into one blob per structure (formatted
+/// area plus its string section ending in a double NUL), the way QEMU's
+/// `-smbios file=` wants them. The end-of-table marker (type 127) is dropped.
+/// Stops at the first malformed structure; never panics.
+pub fn split_dmi(blob: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![];
+    let mut off = 0usize;
+    while off + 4 <= blob.len() {
+        let (ty, len) = (blob[off], blob[off + 1] as usize);
+        if ty == 127 || len < 4 || off + len > blob.len() {
+            break;
+        }
+        // String section: ends at the first double NUL at or after the formatted area.
+        let mut end = off + len;
+        loop {
+            if end + 2 > blob.len() {
+                return out;
+            }
+            if blob[end] == 0 && blob[end + 1] == 0 {
+                end += 2;
+                break;
+            }
+            end += 1;
+        }
+        out.push(blob[off..end].to_vec());
+        off = end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,5 +63,40 @@ mod tests {
     #[test]
     fn short_table_gives_empty() {
         assert_eq!(host_acpi_ids(&[0u8; 12]), (String::new(), String::new()));
+    }
+
+    fn structure(ty: u8, strings: &[&str]) -> Vec<u8> {
+        let mut v = vec![ty, 6, 0, 0, 1, 2];
+        if strings.is_empty() {
+            v.extend([0, 0]);
+        } else {
+            for s in strings {
+                v.extend(s.as_bytes());
+                v.push(0);
+            }
+            v.push(0);
+        }
+        v
+    }
+
+    #[test]
+    fn split_dmi_structures() {
+        let parts = [structure(0, &[]), structure(1, &["Acme", "Box"]), structure(4, &["CPU0"]), structure(4, &["CPU1"]), structure(127, &[])];
+        let blob: Vec<u8> = parts.iter().flatten().copied().collect();
+        let got = split_dmi(&blob);
+        assert_eq!(got.len(), 4);
+        for i in 0..4 {
+            assert_eq!(got[i], parts[i]);
+        }
+    }
+
+    #[test]
+    fn split_dmi_malformed_does_not_panic() {
+        assert!(split_dmi(&[]).is_empty());
+        assert!(split_dmi(&[1, 0, 0, 0, 0, 0]).is_empty()); // length < 4
+        assert!(split_dmi(&[1, 200, 0, 0]).is_empty()); // length past the end
+        let mut b = structure(0, &[]);
+        b.extend([4, 6, 0, 0, 1, 2, b'x']); // unterminated strings
+        assert_eq!(split_dmi(&b).len(), 1);
     }
 }

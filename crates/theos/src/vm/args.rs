@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// QMP control socket (Task 8's wrapper and `theos vm` talk to it).
 pub const QMP_SOCK: &str = "/run/theos/vm/qmp.sock";
@@ -50,7 +50,22 @@ pub struct VmConfig {
 impl VmConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))
+        let c: Self = serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Reject configs that would produce a broken or injectable argv.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.vcpus.is_empty(), "vcpus is empty: the VM needs at least one pinned CPU");
+        for u in &self.usb {
+            anyhow::ensure!(
+                !u.name.is_empty() && u.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "usb relay name {:?}: only ASCII letters, digits, '-' and '_' are allowed",
+                u.name
+            );
+        }
+        Ok(())
     }
 }
 
@@ -70,7 +85,7 @@ impl Argv {
     }
 }
 
-pub fn qemu_args(c: &VmConfig, smbios: &Path, acpi_ids: Option<(String, String)>) -> Vec<String> {
+pub fn qemu_args(c: &VmConfig, smbios: &[PathBuf], acpi_ids: Option<(String, String)>) -> Vec<String> {
     let mut a = Argv(vec![]);
     let st = c.stealth;
 
@@ -95,7 +110,7 @@ pub fn qemu_args(c: &VmConfig, smbios: &Path, acpi_ids: Option<(String, String)>
         a.p("-cpu", "host,topoext=on,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_stimer,hv_synic,hv_vpindex");
     }
 
-    let n = c.vcpus.len().max(1);
+    let n = c.vcpus.len();
     let threads = if n % 2 == 0 { 2 } else { 1 };
     a.p("-smp", format!("{n},sockets=1,cores={},threads={threads}", n / threads));
     a.p("-m", format!("{}G", c.mem_gib));
@@ -104,7 +119,10 @@ pub fn qemu_args(c: &VmConfig, smbios: &Path, acpi_ids: Option<(String, String)>
     a.p("-drive", format!("if=pflash,format=raw,unit=0,readonly=on,file={}", esc(&c.ovmf_code)));
     a.p("-drive", format!("if=pflash,format=raw,unit=1,file={}", esc(&c.ovmf_vars)));
     a.p("-global", "driver=cfi.pflash01,property=secure,value=on");
-    a.p("-smbios", format!("file={}", smbios.display()));
+    // QEMU takes one SMBIOS structure per file.
+    for p in smbios {
+        a.p("-smbios", format!("file={}", p.display()));
+    }
 
     // Passthrough PCI devices, each behind its own root port.
     let rp = if st { "ioh3420" } else { "pcie-root-port" };
@@ -192,7 +210,7 @@ mod tests {
         }
     }
     fn argv(c: &VmConfig, ids: Option<(String, String)>) -> String {
-        qemu_args(c, &PathBuf::from("/tmp/dmi.bin"), ids).join(" ")
+        qemu_args(c, &[PathBuf::from("/tmp/0-type0.bin"), PathBuf::from("/tmp/1-type4.bin"), PathBuf::from("/tmp/2-type4.bin")], ids).join(" ")
     }
 
     #[test]
@@ -241,8 +259,21 @@ mod tests {
     }
 
     #[test]
-    fn smbios_file() {
-        assert!(argv(&cfg(true), None).contains("-smbios file=/tmp/dmi.bin"));
+    fn smbios_one_file_per_structure() {
+        let s = argv(&cfg(true), None);
+        assert!(s.contains("-smbios file=/tmp/0-type0.bin -smbios file=/tmp/1-type4.bin -smbios file=/tmp/2-type4.bin"));
+        assert_eq!(s.matches("-smbios").count(), 3);
+    }
+
+    #[test]
+    fn validate_rejects_bad_config() {
+        let mut c = cfg(true);
+        assert!(c.validate().is_ok());
+        c.vcpus.clear();
+        assert!(c.validate().is_err());
+        let mut c = cfg(true);
+        c.usb[0].name = "k,id=x".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]
@@ -297,7 +328,7 @@ mod tests {
     #[test]
     fn stealth_acpi_ids() {
         let s = argv(&cfg(true), Some(("ALASKA".into(), "A M I   ".into())));
-        assert!(s.contains("q35,accel=kvm,smm=on,kernel-irqchip=on,x-oem-id=ALASKA,x-oem-table-id=A M I"), "{s}");
+        assert!(s.contains("q35,accel=kvm,smm=on,kernel-irqchip=on,x-oem-id=ALASKA,x-oem-table-id=A M I   ,memory-backend=mem"), "{s}");
         assert!(!argv(&cfg(true), None).contains("x-oem"));
         assert!(!argv(&cfg(false), Some(("ALASKA".into(), "A M I   ".into()))).contains("x-oem"));
     }
