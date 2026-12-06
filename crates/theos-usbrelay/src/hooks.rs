@@ -11,13 +11,9 @@ use std::time::Duration;
 use theos::client::Bus;
 use theos::event::Event;
 
-pub enum Msg {
-    Request(Value),
-}
-
 #[derive(Clone)]
 pub struct BusHooks {
-    tx: Sender<Msg>,
+    tx: Sender<Value>,
     source: String,
 }
 
@@ -25,17 +21,19 @@ impl BusHooks {
     /// `name` identifies the relay in `human.input` events (`usbrelay:<name>`).
     pub fn spawn(name: &str) -> BusHooks {
         let (tx, rx) = channel();
-        std::thread::Builder::new().name("usbrelay-bus".into()).spawn(move || pump(rx, |_| Bus::connect().map_err(|e| e.to_string()))).ok();
+        if let Err(e) = std::thread::Builder::new().name("usbrelay-bus".into()).spawn(move || pump(rx, || Bus::connect().map_err(|e| e.to_string()))) {
+            eprintln!("theos-usbrelay: cannot start the theosd hook thread ({e}); pause/human-input hooks are disabled");
+        }
         BusHooks { tx, source: format!("usbrelay:{name}") }
     }
 
     /// A hook handle whose messages go to `tx` (tests).
-    pub fn with_sender(tx: Sender<Msg>, name: &str) -> BusHooks {
+    pub fn with_sender(tx: Sender<Value>, name: &str) -> BusHooks {
         BusHooks { tx, source: format!("usbrelay:{name}") }
     }
 
     fn send(&self, v: Value) {
-        let _ = self.tx.send(Msg::Request(v));
+        let _ = self.tx.send(v);
     }
 
     /// Best-effort `vm.usb` event.
@@ -56,15 +54,15 @@ impl Hooks for BusHooks {
     }
 }
 
-fn pump<C>(rx: Receiver<Msg>, mut connect: impl FnMut(()) -> Result<C, String>)
+fn pump<C>(rx: Receiver<Value>, mut connect: impl FnMut() -> Result<C, String>)
 where
     C: BusLike,
 {
     let mut conn: Option<C> = None;
     let mut warned = false;
-    while let Ok(Msg::Request(req)) = rx.recv() {
+    while let Ok(req) = rx.recv() {
         if conn.is_none() {
-            match connect(()) {
+            match connect() {
                 Ok(c) => {
                     conn = Some(c);
                     warned = false;
@@ -106,9 +104,7 @@ mod tests {
         h.pause();
         h.human_input();
         h.vm_usb("t", "x", 0x1038, 0x1612, "attached");
-        let Msg::Request(a) = rx.recv().unwrap();
-        let Msg::Request(b) = rx.recv().unwrap();
-        let Msg::Request(c) = rx.recv().unwrap();
+        let (a, b, c) = (rx.recv().unwrap(), rx.recv().unwrap(), rx.recv().unwrap());
         assert_eq!(a, json!({"op": "toggle"}));
         assert_eq!(b, json!({"op": "human_input", "source": "usbrelay:kbd"}));
         assert_eq!(c["op"], "emit");
@@ -131,13 +127,13 @@ mod tests {
         let l = log.clone();
         let mut attempts = 0;
         let t = std::thread::spawn(move || {
-            pump(rx, move |_| {
+            pump(rx, move || {
                 attempts += 1;
                 if attempts == 1 { Err("down".into()) } else { Ok(Fake(l.clone())) }
             })
         });
-        tx.send(Msg::Request(json!({"n": 1}))).unwrap(); // dropped
-        tx.send(Msg::Request(json!({"n": 2}))).unwrap();
+        tx.send(json!({"n": 1})).unwrap(); // dropped
+        tx.send(json!({"n": 2})).unwrap();
         drop(tx);
         t.join().unwrap();
         assert_eq!(*log.lock().unwrap(), vec![json!({"n": 2})]);

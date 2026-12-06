@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
+use theos_usbrelay::desc::DescStore;
 use theos_usbrelay::hid::KbdLayout;
 use theos_usbrelay::hooks::BusHooks;
 use theos_usbrelay::port::{self, UsbDev};
@@ -19,7 +20,7 @@ use tokio::process::{Child, Command};
 #[command(version, about)]
 struct Cli {
     /// sysfs port name, e.g. 1-2
-    #[arg(long)]
+    #[arg(long, global = true, default_value = "")]
     port: String,
     /// Unix socket QEMU connects to (chardev socket, reconnect=1)
     #[arg(long)]
@@ -28,8 +29,11 @@ struct Cli {
     #[arg(long, env = "THEOS_USBREDIRECT", default_value = "usbredirect")]
     usbredirect: String,
     /// sysfs root (tests)
-    #[arg(long, default_value = port::SYSFS, hide = true)]
+    #[arg(long, global = true, default_value = port::SYSFS, hide = true)]
     sysfs: PathBuf,
+    /// Where report descriptors are persisted (<state-dir>/<vid>-<pid>/<ep>.bin)
+    #[arg(long, default_value = "/var/lib/theos/usbrelay")]
+    state_dir: PathBuf,
     #[command(subcommand)]
     cmd: Option<Sub>,
 }
@@ -42,6 +46,7 @@ enum Sub {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    anyhow::ensure!(!cli.port.is_empty(), "--port is required");
     if let Some(Sub::Release) = cli.cmd {
         return port::release(&cli.sysfs, &cli.port).with_context(|| format!("release {}", cli.port));
     }
@@ -55,13 +60,15 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let _ = std::fs::remove_file(&listen); // stale socket from a crash
+    // Start from a known state: the kernel drivers own the port, so descriptors are readable.
+    let _ = port::release(&cli.sysfs, &cli.port);
     let listener = UnixListener::bind(&listen).with_context(|| format!("bind {}", listen.display()))?;
     let hooks = BusHooks::spawn(&name);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut cache: HashMap<(u16, u16), HashMap<u8, Vec<u8>>> = HashMap::new();
+    let mut store = DescStore::new(cli.state_dir.clone());
 
     tokio::select! {
-        r = serve(&cli, &listener, &hooks, &mut cache) => { eprintln!("theos-usbrelay: stopped: {r:?}"); }
+        r = serve(&cli, &listener, &hooks, &mut store) => { eprintln!("theos-usbrelay: stopped: {r:?}"); }
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -73,49 +80,89 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, cache: &mut HashMap<(u16, u16), HashMap<u8, Vec<u8>>>) -> Result<()> {
-    let mut last: Option<(u16, u16)> = None;
+const DESC_TIMEOUT: Duration = Duration::from_secs(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+fn backoff(fails: u32) -> Duration {
+    (Duration::from_millis(250) * 2u32.saturating_pow(fails.min(10))).min(BACKOFF_MAX)
+}
+
+fn left(hooks: &BusHooks, cli: &Cli, last: &mut Option<(u16, u16)>) {
+    if let Some((v, p)) = last.take() {
+        hooks.vm_usb("USB device left the VM", &format!("{v:04x}:{p:04x} disconnected from port {}", cli.port), v, p, "disconnected");
+    }
+}
+
+/// Wait for a device on the port, then up to DESC_TIMEOUT for every keyboard
+/// interface's descriptor (re-probing so usbhid can bind). `Err` carries the
+/// vid:pid and the endpoints still missing: fail closed.
+async fn acquire(cli: &Cli, store: &mut DescStore, hooks: &BusHooks, last: &mut Option<(u16, u16)>) -> Result<UsbDev, ((u16, u16), Vec<u8>)> {
     loop {
-        let (qemu, _) = listener.accept().await?;
-        // Wait for any device on the port (including a bootloader PID).
-        let dev = loop {
-            if let Some(d) = port::resolve(&cli.sysfs, &cli.port) {
-                break d;
-            }
-            if let Some((v, p)) = last.take() {
-                hooks.vm_usb("USB device left the VM", &format!("{v:04x}:{p:04x} disconnected from port {}", cli.port), v, p, "disconnected");
-            }
+        let Some(mut dev) = port::resolve(&cli.sysfs, &cli.port) else {
+            left(hooks, cli, last);
             tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
         };
-        let dev = with_cached_descs(dev, cache);
-        last = Some((dev.vid, dev.pid));
-        hooks.vm_usb("USB device attached to VM", &format!("{:04x}:{:04x} on port {}", dev.vid, dev.pid, cli.port), dev.vid, dev.pid, "attached");
-        if let Err(e) = session(cli, &dev, qemu, hooks.clone()).await {
-            eprintln!("theos-usbrelay: session ended: {e:#}");
-        }
-        // Device side is gone or QEMU left: hand the port back; QEMU reconnects.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let _ = port::release(&cli.sysfs, &cli.port);
-        if port::resolve(&cli.sysfs, &cli.port).is_none() {
-            if let Some((v, p)) = last.take() {
-                hooks.vm_usb("USB device left the VM", &format!("{v:04x}:{p:04x} disconnected from port {}", cli.port), v, p, "disconnected");
+        let deadline = tokio::time::Instant::now() + DESC_TIMEOUT;
+        loop {
+            let missing = store.complete(&mut dev);
+            if missing.is_empty() {
+                return Ok(dev);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(((dev.vid, dev.pid), missing));
+            }
+            let _ = port::release(&cli.sysfs, &cli.port);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match port::resolve(&cli.sysfs, &cli.port) {
+                Some(d) => dev = d,
+                None => break, // vanished: back to waiting
             }
         }
     }
 }
 
-/// Once usbredirect owns the device the kernel's HID child (and its report
-/// descriptor) is gone from sysfs, so remember descriptors per vid:pid.
-fn with_cached_descs(mut dev: UsbDev, cache: &mut HashMap<(u16, u16), HashMap<u8, Vec<u8>>>) -> UsbDev {
-    let key = (dev.vid, dev.pid);
-    if dev.hid_descs.is_empty() {
-        if let Some(c) = cache.get(&key) {
-            dev.hid_descs = c.clone();
+async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut DescStore) -> Result<()> {
+    let mut last: Option<(u16, u16)> = None;
+    let mut fails = 0u32;
+    loop {
+        let (qemu, _) = listener.accept().await?;
+        let dev = match acquire(cli, store, hooks, &mut last).await {
+            Ok(d) => d,
+            Err(((v, p), eps)) => {
+                eprintln!("theos-usbrelay: keyboard {v:04x}:{p:04x} not relayed: no report descriptor for endpoints {eps:02x?}");
+                hooks.vm_usb("keyboard not relayed: no report descriptor", &format!("{v:04x}:{p:04x} on port {}: endpoints {eps:02x?}", cli.port), v, p, "refused");
+                drop(qemu);
+                let _ = port::release(&cli.sysfs, &cli.port); // host keeps the keyboard
+                tokio::time::sleep(backoff(fails)).await;
+                fails += 1;
+                continue;
+            }
+        };
+        if last != Some((dev.vid, dev.pid)) {
+            hooks.vm_usb("USB device attached to VM", &format!("{:04x}:{:04x} on port {}", dev.vid, dev.pid, cli.port), dev.vid, dev.pid, "attached");
+            last = Some((dev.vid, dev.pid));
         }
-    } else {
-        cache.insert(key, dev.hid_descs.clone());
+        let ok = match session(cli, &dev, qemu, hooks.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("theos-usbrelay: session ended: {e:#}");
+                false
+            }
+        };
+        // Device side is gone or QEMU left: hand the port back; QEMU reconnects.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = port::release(&cli.sysfs, &cli.port);
+        if port::resolve(&cli.sysfs, &cli.port).is_none() {
+            left(hooks, cli, &mut last);
+        }
+        if ok {
+            fails = 0;
+        } else {
+            tokio::time::sleep(backoff(fails)).await;
+            fails += 1;
+        }
     }
-    dev
 }
 
 async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: BusHooks) -> Result<()> {
@@ -133,8 +180,17 @@ async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: B
 }
 
 fn spawn_usbredirect(bin: &str, dev: &UsbDev, port: u16) -> Result<Child> {
-    Command::new(bin)
-        .arg("--device")
+    let mut cmd = Command::new(bin);
+    // Never outlive a crashed daemon: an orphaned usbredirect would keep the device claimed.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.arg("--device")
         .arg(format!("{}-{}", dev.busnum, dev.devnum))
         .arg("--to")
         .arg(format!("127.0.0.1:{port}"))
@@ -142,5 +198,34 @@ fn spawn_usbredirect(bin: &str, dev: &UsbDev, port: u16) -> Result<Child> {
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawn {bin}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_subcommand_accepts_port_and_sysfs_after_it() {
+        let c = Cli::try_parse_from(["theos-usbrelay", "release", "--port", "1-2", "--sysfs", "/tmp/x"]).unwrap();
+        assert!(matches!(c.cmd, Some(Sub::Release)));
+        assert_eq!((c.port.as_str(), c.sysfs.to_str()), ("1-2", Some("/tmp/x")));
+        let c = Cli::try_parse_from(["theos-usbrelay", "--port", "1-2", "release"]).unwrap();
+        assert!(matches!(c.cmd, Some(Sub::Release)));
+    }
+
+    #[test]
+    fn serve_form_parses() {
+        let c = Cli::try_parse_from(["theos-usbrelay", "--port", "1-2", "--listen", "/run/theos/usbrelay/kbd.sock", "--state-dir", "/tmp/s"]).unwrap();
+        assert!(c.cmd.is_none());
+        assert_eq!(c.listen.unwrap().to_str(), Some("/run/theos/usbrelay/kbd.sock"));
+        assert_eq!(c.state_dir.to_str(), Some("/tmp/s"));
+    }
+
+    #[test]
+    fn backoff_doubles_to_cap() {
+        assert_eq!(backoff(0), Duration::from_millis(250));
+        assert_eq!(backoff(2), Duration::from_secs(1));
+        assert_eq!(backoff(20), BACKOFF_MAX);
+    }
 }
 
