@@ -23,3 +23,12 @@ passthrough_is_byte_identical (1000 packets), qemu_to_dev_unchanged, pause_chord
 - Suppression ends only when Esc and both GUI keys are all released (not "all keys up"), per the held-key requirement.
 - Hooks are called inline on the dev->QEMU path, so they must not block.
 - Cargo.lock changed (new deps).
+
+## Fix report (review follow-up)
+Changes in relay.rs:
+- Suppression and prev-set state are now keyed by (endpoint, report id), so a consumer/system report on the same endpoint neither ends suppression nor is filtered. It is forwarded unchanged.
+- pause() refractory of 300 ms (PAUSE_REFRACTORY): a chord detected within 300 ms of the last pause() still gets the release-all replacement and suppression, but does not call pause() again.
+- Cargo.toml: the dev-dependency tokio now only adds `test-util`; file ends with a newline.
+New tests: consumer_report_mid_chord_does_not_end_suppression (id 1 keyboard + id 2 layout on one endpoint; checks the id byte in the release-all and a byte-identical consumer report), second_pause_within_refractory_is_skipped (paused time), super_shift_s_passes, rgui_esc_pauses, esc_first_then_super_does_not_pause, ids64_replacement_carries_64bit_id (hellos from both sides, 64-bit id preserved). Report-id layout: pressed() checks and strips the id byte; release_all emits it.
+Command: `nix develop -c cargo test -p theos-usbrelay relay` -> 13 passed, 0 failed.
+Note: I did not run a separate RED for these (fix and tests were written together).

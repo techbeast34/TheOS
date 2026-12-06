@@ -25,16 +25,20 @@ pub trait Hooks: Send {
 
 #[derive(Default)]
 struct EpState {
-    /// Last pressed set seen (unfiltered), per report id.
-    prev: HashMap<Option<u8>, BTreeSet<u8>>,
+    /// Last pressed set seen (unfiltered) for this (endpoint, report id).
+    prev: BTreeSet<u8>,
     suppressing: bool,
 }
 
+/// pause() is not called again within this long of the previous call.
+pub const PAUSE_REFRACTORY: Duration = Duration::from_millis(300);
+
 struct Filter<H> {
     layouts: HashMap<u8, Vec<KbdLayout>>,
-    eps: HashMap<u8, EpState>,
+    eps: HashMap<(u8, Option<u8>), EpState>,
     chord_active: bool,
     last_human: Option<Instant>,
+    last_pause: Option<Instant>,
     hooks: H,
 }
 
@@ -68,8 +72,8 @@ impl<H: Hooks> Filter<H> {
             return Action::Forward;
         };
         let now = pressed(layout, data);
-        let st = self.eps.entry(ep).or_default();
-        let prev = st.prev.insert(layout.report_id, now.clone()).unwrap_or_default();
+        let st = self.eps.entry((ep, layout.report_id)).or_default();
+        let prev = std::mem::replace(&mut st.prev, now.clone());
 
         if st.suppressing {
             if now.contains(&ESC) || now.contains(&LGUI) || now.contains(&RGUI) {
@@ -88,7 +92,11 @@ impl<H: Hooks> Filter<H> {
             let rel = interrupt_packet(id, ep, &release_all(layout), ids64);
             if !self.chord_active {
                 self.chord_active = true;
-                self.hooks.pause();
+                let t = Instant::now();
+                if self.last_pause.map_or(true, |l| t.duration_since(l) >= PAUSE_REFRACTORY) {
+                    self.last_pause = Some(t);
+                    self.hooks.pause();
+                }
             }
             return Action::Replace(rel);
         }
@@ -112,7 +120,7 @@ where
     let (mut dr, mut dw) = split(dev);
     let mut q_framer = Framer::new(state.clone(), Side::Qemu);
     let mut d_framer = Framer::new(state.clone(), Side::Dev);
-    let mut filter = Filter { layouts, eps: HashMap::new(), chord_active: false, last_human: None, hooks };
+    let mut filter = Filter { layouts, eps: HashMap::new(), chord_active: false, last_human: None, last_pause: None, hooks };
 
     let to_dev = async {
         let mut buf = vec![0u8; 16384];
@@ -336,5 +344,129 @@ mod tests {
         r.dev.write_all(&pkt(9, 0x81, &rep(0, &[]))).await.unwrap();
         let (_, c) = finish(r).await;
         assert_eq!(c.1, 2);
+    }
+
+    const RG: u8 = 0x80;
+    const SHIFT: u8 = 0x02;
+
+    #[tokio::test(start_paused = true)]
+    async fn super_shift_s_passes() {
+        let mut r = rig(&[0x81]);
+        let seq = [rep(LG | SHIFT, &[]), rep(LG | SHIFT, &[0x16])];
+        let want: Vec<u8> = seq.iter().enumerate().flat_map(|(i, s)| pkt(i as u64, 0x81, s)).collect();
+        r.dev.write_all(&want).await.unwrap();
+        let (out, c) = finish(r).await;
+        assert_eq!(out, want);
+        assert_eq!(c.0, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rgui_esc_pauses() {
+        let mut r = rig(&[0x81]);
+        r.dev.write_all(&pkt(0, 0x81, &rep(RG, &[0x29]))).await.unwrap();
+        let (out, c) = finish(r).await;
+        assert_eq!(out, pkt(0, 0x81, &rep(0, &[])));
+        assert_eq!(c.0, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn esc_first_then_super_does_not_pause() {
+        let mut r = rig(&[0x81]);
+        let seq = [rep(0, &[0x29]), rep(LG, &[0x29])];
+        let want: Vec<u8> = seq.iter().enumerate().flat_map(|(i, s)| pkt(i as u64, 0x81, s)).collect();
+        r.dev.write_all(&want).await.unwrap();
+        let (out, c) = finish(r).await;
+        assert_eq!(out, want);
+        assert_eq!(c.0, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_pause_within_refractory_is_skipped() {
+        let mut r = rig(&[0x81, 0x82]);
+        r.dev.write_all(&pkt(0, 0x81, &rep(LG, &[0x29]))).await.unwrap();
+        r.dev.write_all(&pkt(1, 0x81, &rep(0, &[]))).await.unwrap();
+        // B shows the chord after A has left suppression.
+        r.dev.write_all(&pkt(2, 0x82, &rep(LG, &[0x29]))).await.unwrap();
+        r.dev.write_all(&pkt(3, 0x82, &rep(0, &[]))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        r.dev.write_all(&pkt(4, 0x81, &rep(LG, &[0x29]))).await.unwrap();
+        let (_, c) = finish(r).await;
+        assert_eq!(c.0, 2); // first chord (A+B merged) and the one after 400 ms
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ids64_replacement_carries_64bit_id() {
+        let (mut qemu, qa) = duplex(1 << 20);
+        let (mut dev, db) = duplex(1 << 20);
+        let rec = Rec::default();
+        let h = tokio::spawn(relay(qa, db, HashMap::from([(0x81, vec![boot()])]), rec.clone()));
+        let mut body = vec![0u8; 64];
+        body.extend_from_slice(&(1u32 << 5).to_le_bytes());
+        let mut hello = 0u32.to_le_bytes().to_vec();
+        hello.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        hello.extend_from_slice(&0u32.to_le_bytes());
+        hello.extend(body);
+        qemu.write_all(&hello).await.unwrap();
+        dev.write_all(&hello).await.unwrap();
+        // Hellos must be framed before the next packet is read.
+        let mut got = vec![0u8; hello.len()];
+        qemu.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello);
+        let id = 0x1_0000_0002u64;
+        dev.write_all(&interrupt_packet(id, 0x81, &rep(LG, &[0x29]), true)).await.unwrap();
+        dev.shutdown().await.unwrap();
+        h.await.unwrap().unwrap();
+        let mut out = Vec::new();
+        qemu.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, interrupt_packet(id, 0x81, &rep(0, &[]), true));
+        assert_eq!(rec.0.lock().unwrap().0, 1);
+    }
+
+    fn id_layouts() -> Vec<KbdLayout> {
+        vec![
+            KbdLayout {
+                report_id: Some(1),
+                len: 9,
+                fields: vec![
+                    Field::Bitmap { bit: 0, count: 8, first: 0xE0 },
+                    Field::Array { bit: 16, count: 6, size: 8, logical_min: 0, logical_max: 255, first: 0 },
+                ],
+            },
+            KbdLayout { report_id: Some(2), len: 3, fields: vec![] },
+        ]
+    }
+    fn irep(m: u8, keys: &[u8]) -> Vec<u8> {
+        let mut v = vec![1];
+        v.extend(rep(m, keys));
+        v
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consumer_report_mid_chord_does_not_end_suppression() {
+        let (mut qemu, qa) = duplex(1 << 20);
+        let (mut dev, db) = duplex(1 << 20);
+        let rec = Rec::default();
+        let h = tokio::spawn(relay(qa, db, HashMap::from([(0x81, id_layouts())]), rec.clone()));
+        let cons = vec![2u8, 0xE9, 0x00];
+        let seq = [
+            irep(LG, &[]),
+            irep(LG, &[0x29]),
+            cons.clone(),
+            irep(LG, &[0x29]),
+            irep(0, &[0x04]),
+        ];
+        for (i, s) in seq.iter().enumerate() {
+            dev.write_all(&pkt(i as u64, 0x81, s)).await.unwrap();
+        }
+        dev.shutdown().await.unwrap();
+        h.await.unwrap().unwrap();
+        let mut out = Vec::new();
+        qemu.read_to_end(&mut out).await.unwrap();
+        let mut want = pkt(0, 0x81, &seq[0]);
+        want.extend(pkt(1, 0x81, &[1, 0, 0, 0, 0, 0, 0, 0, 0])); // release_all keeps the id byte
+        want.extend(pkt(2, 0x81, &cons));
+        want.extend(pkt(4, 0x81, &seq[4]));
+        assert_eq!(out, want);
+        assert_eq!(rec.0.lock().unwrap().0, 1);
     }
 }
