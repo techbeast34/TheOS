@@ -213,6 +213,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ui::UiCmd,
     },
+    /// The Windows VM: QEMU argv.
+    Vm {
+        #[command(subcommand)]
+        cmd: crate::vm::VmCmd,
+    },
 }
 
 pub type Out = anyhow::Result<Value>;
@@ -256,6 +261,7 @@ pub fn main() {
         Cmd::Limits => limits::limits(),
         Cmd::Wake { cmd } => limits::wake(cmd),
         Cmd::Ui { cmd } => ui::run(cmd),
+        Cmd::Vm { cmd } => crate::vm::run(cmd),
     };
     match res {
         Ok(Value::Null) => {}
