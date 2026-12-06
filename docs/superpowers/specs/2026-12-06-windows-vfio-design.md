@@ -20,8 +20,11 @@ GPU and every monitor belong to Windows while the VM runs.
 - Boot the same Windows install from the NVMe in a VM, and keep it bootable on bare metal.
 - Pass through the 5070 (video and HDMI audio) and the NVMe controller with vfio-pci.
 - Give the VM the host's identity: CPU model (`-cpu host`), SMBIOS tables copied from
-  `/sys/firmware/dmi/tables`, and Secure Boot with Microsoft keys plus a TPM 2.0 (OVMF and
-  swtpm).
+  `/sys/firmware/dmi/tables`, Secure Boot with Microsoft keys (OVMF), and the **real fTPM
+  passed through**.
+- **Stealth:** the VM should not be identifiable as a VM to the common checks
+  (owner, 12-06). That lets an infection behave normally, so a live sample can be captured
+  from the host (memory over QMP, traffic on the tap).
 - Input relay: real USB devices are proxied into the VM byte-for-byte (same descriptors,
   endpoints and vendor traffic), while TheOS still reads them, so Super+Escape always
   reaches TheOS.
@@ -34,8 +37,10 @@ GPU and every monitor belong to Windows while the VM runs.
 
 ## Non-goals
 
-- Hiding the hypervisor from anti-cheat. The VM matches the machine's identity for caches and
-  activation, not to defeat detection. Games that refuse VMs run on bare metal.
+- Beating timing-based VM detection (CPUID/RDTSC exit timing) in the first version. That needs
+  KVM patches. It may come later.
+- Turning the owner's real install into a honeypot. A deliberate honeypot gets its own
+  disposable install (see Stealth).
 - Snapshots of the Windows disk. It's the owner's data on a passed-through raw device.
 - Looking Glass or a host-side viewer. The monitors are on the 5070 and go to Windows.
 
@@ -95,15 +100,24 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
 ### 2. VM definition (`nix/modules/vm/windows.nix`, plain QEMU under systemd, QMP socket)
 
 - **Firmware and TPM:** OVMF with Secure Boot and Microsoft keys enrolled. Its vars file
-  lives in `/var/lib/theos/vm/`. swtpm runs as TPM 2.0.
+  lives in `/var/lib/theos/vm/`.
+  - The TPM is `tpm-passthrough` of the host fTPM (`/dev/tpm0`, CRB, TPM 2.0), using the
+    tpm-tis frontend; check which frontends QEMU allows with passthrough.
+  - TheOS uses no TPM (checked 12-06: nothing in the flake, no TPM hwrng), so the guest gets
+    it to itself. Windows sees the same endorsement key, so Hello and device identity
+    should hold.
+  - PCR values differ because OVMF measures different firmware. Anything sealed to PCRs
+    won't unseal in the VM. BitLocker isn't in use.
+  - Malware in the guest can use or clear the real TPM.
   - Windows boots from its own ESP on the NVMe, read through the passed controller. Nothing on
     the host writes that ESP. Windows only writes boot entries to the VM's own NVRAM.
 - **CPU:**
   - `-cpu host,topoext`, 6 cores / 12 threads, pinned;
   - the host keeps 2 cores / 4 threads (cores 0 and 1 and their SMT siblings);
   - `kvm=on`, with no tricks to hide the hypervisor.
-- **Memory:** 20 GB backed by 2 MiB hugepages, allocated when the VM starts and freed when it
-  stops. The host keeps about 12 GB.
+- **Memory:** 24 GB as 1 GiB hugepages, reserved on the kernel command line of the
+  `windows-vm` entry. The host keeps about 8 GB. The GPU LLM isn't available in VM mode, so
+  the host is light (Claude Code, cockpit server, relay, theosd).
 - **SMBIOS:** `-smbios file=` with the host's type 0/1/2/3/4/17 tables, so the system UUID,
   board and serials match bare metal.
 - **Devices:**
@@ -178,6 +192,48 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
   or Fast Startup is on.
 - Run `theos boot-check` after anything boot-related.
 
+### 7. Stealth profile (default on, switch: `theos.vm.windows.stealth`)
+
+| Tell | Fix |
+|---|---|
+| CPUID hypervisor bit, leaf 0x40000000 "KVMKVMKVM" | `-cpu host,-hypervisor,kvm=off`, no `hv_*` enlightenments (costs a few % in timer and interrupt overhead; measure with stealth off and on) |
+| SMBIOS "QEMU"/"Bochs" | the host tables, copied (already in 2) |
+| ACPI OEM ids BOCHS/BXPC | `-machine q35,x-oem-id=…,x-oem-table-id=…` set to the host's values from `/sys/firmware/acpi/tables` |
+| OVMF FirmwareVendor "EDK II", boot logo, strings | OVMF built in Nix with patched vendor strings |
+| Red Hat PCI ids (1b36/1af4): qemu-xhci, virtio, pcie-root-port | `nec-usb-xhci`, `e1000e` NIC with a MAC under a real vendor OUI, `ioh3420` root ports; no virtio devices |
+| QEMU USB `usb-kbd`/`usb-tablet` ("QEMU" strings) | removed; Claude's input goes through the relay instead, as extra reports on a relayed device or a cloned HID device |
+| Bridge app and virtio-serial | the Bridge talks over the e1000e host-only link and installs under a neutral name |
+| Disk and GPU | real (vfio), already undetectable |
+| Intel Q35 chipset on an AMD CPU | **remains**; QEMU has no AMD chipset model. Documented |
+| CPUID/RDTSC exit timing | **remains** (non-goal for v1) |
+
+Verify with the standard anti-VM check suites (pafish, al-khaser). Downloading them needs the
+owner's OK each time, and they run only inside the VM.
+
+**Capture from outside the guest:**
+
+- memory: `dump-guest-memory` over QMP, or a pause and a read of QEMU's guest RAM;
+- network: pcap on the tap.
+
+The NVMe is passed through raw, so the host can't watch disk writes as they happen. Do disk
+forensics afterwards from a read-only mount.
+
+**Real install vs honeypot:**
+
+- The real install has the owner's signed-in accounts and a raw disk with no snapshot.
+- Malware in it also runs on the next bare-metal boot, with the real TPM and firmware access.
+
+So stealth on the real install is for catching an *accidental* infection. A deliberate
+honeypot runs a separate disposable Windows on a qcow2:
+
+- the same stealth profile, the passed GPU optional;
+- snapshot and revert;
+- network on a quarantine VLAN (the IoT VLAN plan's switch).
+
+**Side effect:** stealth also hides the VM from anti-cheat. Playing VM-banned games through it
+breaks those games' terms and risks bans; that's the owner's call. Claude still asks before
+touching any online game.
+
 ## Verification
 
 1. **Shader caches:**
@@ -203,16 +259,14 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
 
 ## Owner decisions and open items
 
-- Decided: approach A; full GG read/write including firmware; Claude may drive the VM.
+- Decided: approach A; full GG read/write including firmware; Claude may drive the VM; 24 GB
+  RAM; TPM passthrough; stealth (12-06).
 - **Open: cockpit location in VM mode.**
   - Default: inside the Bridge only.
   - Alternative: move one monitor cable to a motherboard port so the cockpit stays on Linux.
 - **Recommended before the first VM boot:** the owner makes a Windows restore point or a disk
   image. A passed-through disk has no snapshot.
-- **Known side effects:**
-  - Windows Hello PIN and other TPM-bound keys don't work in the VM (different TPM), so sign
-    in with a password there.
-  - The VM's NIC is a new adapter to Windows.
+- **Known side effects:** the VM's NIC is a new adapter to Windows.
 - The boot menu entry `windows-vm` needs the owner's OK (the guard asks).
 
 ## Left to the builder
