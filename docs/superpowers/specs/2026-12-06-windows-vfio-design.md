@@ -1,0 +1,224 @@
+# Windows VM with full passthrough: design
+
+Status: draft, waiting on owner approval (2026-12-06)
+
+## Intent
+
+The owner wants to run their **existing** Windows install (the NVMe) as a VM while TheOS
+and Claude keep running. The VM gets the whole RTX 5070 at native speed. Windows has to see
+the same hardware it sees on bare metal, so that:
+
+- games keep their shader caches;
+- activation holds;
+- SteelSeries GG works normally, including firmware updates.
+
+Claude's terminal and cockpit reach the owner through a small Windows program, because the
+GPU and every monitor belong to Windows while the VM runs.
+
+## Goals
+
+- Boot the same Windows install from the NVMe in a VM, and keep it bootable on bare metal.
+- Pass through the 5070 (video and HDMI audio) and the NVMe controller with vfio-pci.
+- Give the VM the host's identity: CPU model (`-cpu host`), SMBIOS tables copied from
+  `/sys/firmware/dmi/tables`, and Secure Boot with Microsoft keys plus a TPM 2.0 (OVMF and
+  swtpm).
+- Input relay: real USB devices are proxied into the VM byte-for-byte (same descriptors,
+  endpoints and vendor traffic), while TheOS still reads them, so Super+Escape always
+  reaches TheOS.
+- Windows companion app ("TheOS Bridge"):
+  - shows Claude's terminal, the HANDS action log, vitals and a pause button;
+  - gives Claude eyes in Windows (screenshots and the UI Automation tree);
+  - always shows a visible "Claude is looking" indicator.
+- Claude can drive the VM with synthetic input, under the same human-input lockout as on
+  Linux.
+
+## Non-goals
+
+- Hiding the hypervisor from anti-cheat. The VM matches the machine's identity for caches and
+  activation, not to defeat detection. Games that refuse VMs run on bare metal.
+- Snapshots of the Windows disk. It's the owner's data on a passed-through raw device.
+- Looking Glass or a host-side viewer. The monitors are on the 5070 and go to Windows.
+
+## Anti-goals (failure even if it "works")
+
+- Windows can no longer boot on bare metal, loses activation, or rebuilds shader caches.
+- The keyboard gets bricked during a firmware update that passes through the relay.
+- A human loses the ability to pause Claude or see what Claude is doing.
+- The host regularly needs a cold power cycle (the Blackwell reset bug).
+
+## Facts found (2026-12-06, read-only)
+
+- **IOMMU groups:** the 5070 (01:00.0 and .1) is group 12, alone. The NVMe controller
+  (02:00.0, Lexar NQ700) is group 13, alone. Each USB controller has its own group. No ACS
+  override is needed.
+- **TheOS root:** the USB "Mass Storage" drive (sda). The NVMe is free to hand over.
+  `/mnt/win/TheOS-*` is unreachable from Linux while the VM runs.
+- **Disk state:** no BitLocker. Hibernation/Fast Startup was off when checked on 12-05.
+- **Monitors:** all three connected monitors and the HD60 X capture card are on the 5070
+  (card1). The iGPU (card2) has nothing connected.
+- **Hardware:** 8 cores / 16 threads, 32 GB RAM.
+- **Reset bug:** RTX 50 cards can fail FLR or D3cold→D0 after guest shutdown, and then need a
+  host power cycle. This is reported on the 5070 and 5070 Ti. Workarounds:
+  - empty `reset_method`;
+  - avoid nvidia-drm modeset on the passed card;
+  - kernel choice (a 7.0 regression is reported).
+
+  None is proven.
+
+## Approaches considered (input)
+
+- **A. usbredir proxy with a filter (chosen by the owner).** QEMU `usb-redir` connects over a
+  socket to a relay on the host. The relay owns the real device through usbfs and forwards
+  every USB transfer both ways. It parses keyboard interrupt-IN reports with the device's HID
+  report descriptor, and it holds back only TheOS hotkeys.
+- **B. `dummy_hcd` gadget clone.** Needs a custom kernel module, and the gadget stack is
+  fragile at high polling rates.
+- **C. USB controller passthrough.** TheOS sees no input, so the pause key would depend on
+  Windows. Rejected.
+
+## Design
+
+### 1. Mode switch: boot-time "VM mode" (Claude's call; the boot entry needs the owner's OK)
+
+A NixOS specialisation `windows-vm` adds a boot menu entry. In that entry:
+
+- vfio-pci claims 01:00.0, 01:00.1 and 02:00.0 at boot (ids from `/etc/theos-local`), and
+  the nvidia modules don't load;
+- the host desktop runs headless on the iGPU (amdgpu render node), or the cockpit runs
+  without a compositor (see 5);
+- `theos-vm-windows.service` starts the VM.
+
+Why boot time rather than hot switching: the reset bug makes handing the card back to Linux
+unreliable, and Hyprland would also have to move off the NVIDIA card. **Returning to normal
+TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug tests.
+
+### 2. VM definition (`nix/modules/vm/windows.nix`, plain QEMU under systemd, QMP socket)
+
+- **Firmware and TPM:** OVMF with Secure Boot and Microsoft keys enrolled. Its vars file
+  lives in `/var/lib/theos/vm/`. swtpm runs as TPM 2.0.
+  - Windows boots from its own ESP on the NVMe, read through the passed controller. Nothing on
+    the host writes that ESP. Windows only writes boot entries to the VM's own NVRAM.
+- **CPU:**
+  - `-cpu host,topoext`, 6 cores / 12 threads, pinned;
+  - the host keeps 2 cores / 4 threads (cores 0 and 1 and their SMT siblings);
+  - `kvm=on`, with no tricks to hide the hypervisor.
+- **Memory:** 20 GB backed by 2 MiB hugepages, allocated when the VM starts and freed when it
+  stops. The host keeps about 12 GB.
+- **SMBIOS:** `-smbios file=` with the host's type 0/1/2/3/4/17 tables, so the system UUID,
+  board and serials match bare metal.
+- **Devices:**
+  - vfio-pci for the GPU, with `x-pci-sub-vendor-id` and `x-pci-sub-device-id` set to the
+    real values, so the cache keys match;
+  - vfio-pci for the NVMe;
+  - `usb-redir` chardevs, one per relayed device;
+  - `usb-kbd` and `usb-tablet` for Claude's input;
+  - virtio-net on a host-only bridge for the Bridge app;
+  - a second virtio-net (or bridged NIC) for internet.
+- **Pause key:** the VM runs as a system service, not in Claude's process tree. Super+Escape
+  freezes Claude, and the owner's Windows keeps running.
+
+### 3. Input relay (`crates/theos-usbrelay`, Rust)
+
+- A man-in-the-middle on the usbredir protocol:
+  - QEMU's `usb-redir` socket ↔ the relay ↔ a usbredirhost instance (the libusbredirhost
+    library) that owns the real device.
+  - The relay parses the usbredir packet stream (header: type, length, id), so all USB
+    semantics stay in the tested upstream library.
+- **Selection:** devices are chosen by **physical port path** in `/etc/theos-local`, not by
+  VID:PID. When the keyboard re-enumerates as a bootloader with a new PID during a GG firmware
+  update, the relay proxies the new device on the same port with no filtering.
+  - The relay must never drop or reorder transfers during that window. It logs the
+    re-enumeration to the bus.
+- **Hotkeys:**
+  - On a keyboard interface (HID boot or NKRO, decoded from the report descriptor), the relay
+    tracks pressed keys.
+  - When Super+Escape is detected:
+    - it calls TheOS's pause path;
+    - it sends Windows an all-keys-released report;
+    - it suppresses that chord.
+  - The hotkey list is configurable. Only the pause key is in it at first.
+- **Human-input signal:** the relay publishes "human input at T" on the bus. The 3-second
+  lockout then works for VM input too.
+- **Policy:** full read/write passthrough, including GG profile, actuation and firmware writes
+  (owner decision, 12-06). The machine.md rule "never write keyboard onboard memory" still
+  applies to Claude, not to the owner's GG.
+- **Latency target:** under 0.5 ms added at 1 kHz. Measure it.
+
+### 4. Claude's input into the VM
+
+- `theos input --vm …` maps to QMP `input-send-event` on the `usb-kbd` and `usb-tablet`
+  devices (absolute coordinates). No custom driver.
+- It refuses during the human lockout, and while a game on the owner's online list is in the
+  foreground (ask first, same as the memory rule).
+
+### 5. TheOS Bridge (Windows app, Rust, WebView2)
+
+- **Host side:** in VM mode a small HTTPS/WebSocket server is bound **only** to the host-only
+  bridge. It serves:
+  - the terminal (a tmux attach over a websocket, in xterm.js);
+  - the HANDS action log;
+  - vitals;
+  - pause and resume.
+
+  It authenticates with a per-boot token, which reaches Windows over a virtio-serial port.
+- **Windows side:**
+  - a window and a tray icon;
+  - a pause button that works exactly like Super+Escape;
+  - **eyes:** DXGI Desktop Duplication screenshots and a UI Automation tree, served to the
+    host on request (`theos vm shot`, `theos vm ui`). A visible indicator shows whenever
+    Claude captures.
+- **On bare metal:** the app finds no host, stays idle and says so.
+- **Install:** virtio-win drivers (net, serial) and the signed Bridge installer. These are
+  changes to the owner's Windows, and the owner requested them.
+
+### 6. Safety checks before every VM start
+
+- Refuse if the NVMe is mounted on the host.
+- Read (ro) the NTFS dirty flag and the hiberfil header, and refuse if Windows is hibernated
+  or Fast Startup is on.
+- Run `theos boot-check` after anything boot-related.
+
+## Verification
+
+1. **Shader caches:**
+   - before the first VM boot, record the NVIDIA `DXCache` and `GLCache` file list, sizes and
+     hashes, and the Steam `shadercache`, from a read-only mount;
+   - after a VM session and one game launch, the old files are unchanged and nothing big was
+     added.
+2. **Activation:** `slmgr /xpr` shows activated in both the VM and on bare metal.
+3. **Bare metal:** the owner boots Windows natively afterwards and it works.
+4. **Reset bug:**
+   - VM start, stop, start three times, and a guest reboot;
+   - try `reset_method` empty and the default;
+   - if the card dies, document it and keep the reboot-to-return mode.
+5. **Relay:**
+   - typing and polling-rate test;
+   - Super+Escape pauses Claude and Windows sees no stuck keys;
+   - GG reads and writes the lighting;
+   - a firmware update passes through (only when GG offers one; owner-initiated).
+6. **Bridge:**
+   - the terminal works;
+   - the pause button freezes Claude;
+   - the capture indicator shows.
+
+## Owner decisions and open items
+
+- Decided: approach A; full GG read/write including firmware; Claude may drive the VM.
+- **Open: cockpit location in VM mode.**
+  - Default: inside the Bridge only.
+  - Alternative: move one monitor cable to a motherboard port so the cockpit stays on Linux.
+- **Recommended before the first VM boot:** the owner makes a Windows restore point or a disk
+  image. A passed-through disk has no snapshot.
+- **Known side effects:**
+  - Windows Hello PIN and other TPM-bound keys don't work in the VM (different TPM), so sign
+    in with a password there.
+  - The VM's NIC is a new adapter to Windows.
+- The boot menu entry `windows-vm` needs the owner's OK (the guard asks).
+
+## Left to the builder
+
+- The exact QEMU flags.
+- The details of the usbredir packet parser.
+- The cockpit web server shape.
+- The Bridge UI layout.
+- Hugepage handling.
