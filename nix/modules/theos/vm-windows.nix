@@ -24,7 +24,8 @@ let
   # The patched OVMF and the cross-built Desk Companion installer are NOT part of
   # any system closure (a failed edk2 or mingw build must never block a normal
   # `theos gen switch`). They are `system.build.windowsVm.*`, built on demand by
-  # `theos-vm-prepare` into GC-rooted links here; the VM's first start runs it.
+  # `theos-vm-prepare` (installed whenever the VM is enabled) into GC-rooted links
+  # here; the VM's first start builds the firmware if it is still missing.
   ovmf = pkgs.callPackage ../../pkgs/ovmf-stealth.nix { vendor = cfg.firmwareVendor; };
   qemu = pkgs.qemu_kvm;
   bridgeInstaller = pkgs.callPackage ../../pkgs/bridge-win.nix { };
@@ -179,15 +180,20 @@ let
     log("QEMU exited after %ds: clean shutdown" % (time.time() - t0))
   '';
 
+  # First ExecStartPre, before preflight and bind: the NVMe is never bound for a start whose
+  # firmware build then fails. The build (first start only) fetches sources, so it is announced.
+  ensureFirmware = pkgs.writeShellScript "theos-vm-windows-firmware" ''
+    set -euo pipefail
+    [ -e ${firmwareLink}/FV/OVMF_CODE.fd ] && exit 0
+    ${theos}/bin/theos event warn -t "Windows VM" "Building the VM firmware (first start only, several minutes)…" || true
+    ${prepare}/bin/theos-vm-prepare --firmware
+    ${theos}/bin/theos event warn -t "Windows VM" "VM firmware built; starting Windows." || true
+  '';
+
   # Reads the argv from `theos vm args` and becomes QEMU.
   runner = pkgs.writeShellScript "theos-vm-windows-run" ''
     set -euo pipefail
     export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.jq pkgs.util-linux pkgs.python3 ]}:$PATH
-    # The firmware is built on demand (see `prepare`), the first time only.
-    if [ ! -e ${firmwareLink}/FV/OVMF_CODE.fd ]; then
-      echo "VM firmware missing: building it now (theos-vm-prepare --firmware)" >&2
-      ${prepare}/bin/theos-vm-prepare --firmware
-    fi
     # The guest's UEFI variables persist in ${vmDir}; first start copies the
     # template that already has the Microsoft keys enrolled.
     if [ ! -e ${vmDir}/OVMF_VARS.fd ]; then
@@ -236,7 +242,7 @@ let
     # The first ExecStartPre/ExecStart that ran and did not exit 0.
     step=$(systemctl show "$unit" -p ExecStartPre -p ExecStart --value | grep -o '{[^}]*}' \
       | grep 'code=' | grep -v 'code=(null)' | grep -v 'status=0[^0-9]' | head -n1 \
-      | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | sed 's|/nix/store/[^/ ]*/bin/||g; s|/nix/store/[^ ]*/||g')
+      | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | sed 's|/nix/store/[^ ]*/bin/||g; s|/nix/store/[a-z0-9]\{32\}-||g')
     result=''${MONITOR_SERVICE_RESULT:-unknown}
     status=''${MONITOR_EXIT_STATUS:-?}
     tail=$(journalctl -u "$unit" -n 8 --no-pager -o cat 2>/dev/null | cut -c1-200)
@@ -346,6 +352,9 @@ in
 
     # Built only on demand (`theos-vm-prepare`), never as part of a system closure.
     system.build.windowsVm = { firmware = ovmf.fd; inherit bridgeInstaller; };
+    # In the normal boot too, so the firmware can be built before the first windows-vm boot.
+    # A script only: neither the firmware nor the installer enters the closure.
+    environment.systemPackages = [ prepare ];
 
     specialisation.windows-vm.configuration = {
       system.nixos.tags = [ "windows-vm" ];
@@ -416,7 +425,7 @@ in
         ln -s ${configCheck} $out/vm-windows-config-check
       '';
       # `theos-vm-prepare` builds the firmware and the Bridge installer (for `theos vm bridge-installer`).
-      environment.systemPackages = [ qemu prepare ];
+      environment.systemPackages = [ qemu ];
 
       systemd.services = lib.listToAttrs (map relayUnit usbList) // {
         theosd.serviceConfig.RuntimeDirectoryPreserve = "yes";
@@ -446,10 +455,10 @@ in
           wantedBy = [ "multi-user.target" ];
           # Wants, not Requires: restarting a relay must not restart Windows; QEMU's
           # usb-redir chardev reconnects on its own (reconnect-ms).
-          wants = map (u: "theos-usbrelay@${u.name}.service") usbList;
+          wants = map (u: "theos-usbrelay@${u.name}.service") usbList ++ [ "network-online.target" ];
           requires = [ "theos-vm-bridge-fw.service" ];
           after = map (u: "theos-usbrelay@${u.name}.service") usbList
-            ++ [ "theos-vm-bridge-fw.service" "network.target" "NetworkManager.service" "theosd.service" ];
+            ++ [ "theos-vm-bridge-fw.service" "network.target" "network-online.target" "NetworkManager.service" "theosd.service" ];
           unitConfig.RequiresMountsFor = [ hugeDir vmDir ];
           onFailure = [ "theos-vm-windows-failed.service" ];
           environment = {
@@ -459,6 +468,7 @@ in
           serviceConfig = {
             Type = "simple";
             ExecStartPre = [
+              "${ensureFirmware}"
               "${theos}/bin/theos vm preflight"
               "${theos}/bin/theos vm bind"
             ];
@@ -471,6 +481,8 @@ in
             Restart = "no";
             KillMode = "control-group";
             TimeoutStopSec = 300;
+            # The first start may build the firmware (ExecStartPre).
+            TimeoutStartSec = "60min";
           };
         };
       };
