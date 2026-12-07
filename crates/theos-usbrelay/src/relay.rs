@@ -118,6 +118,10 @@ struct Filter<H> {
     /// What Claude held when a human took over, still to be released.
     release_keys: Option<Key>,
     release_mouse: Option<Key>,
+    /// Where Claude's last WRITTEN keyboard / mouse report left keys or buttons down (cleared
+    /// only when a release is written). A queued release dropped by a takeover is not a release.
+    sent_keys: Option<Key>,
+    sent_mouse: Option<Key>,
     /// Highest device interrupt id seen, and the private counter of injected ids.
     last_id: u64,
     next_id: u64,
@@ -133,6 +137,15 @@ enum Action {
 struct Emit {
     ep: u8,
     data: Vec<u8>,
+    /// What writing it leaves Claude holding there.
+    sets: Sets,
+}
+
+/// Claude's state on a report once an [`Emit`] is written.
+#[derive(Clone, Copy)]
+enum Sets {
+    Keys(Key, bool),
+    Mouse(Key, bool),
 }
 
 fn is_pause_set(s: &BTreeSet<u8>) -> bool {
@@ -147,11 +160,13 @@ impl<H: Hooks> Filter<H> {
             c.send_modify(|e| *e += 1);
         }
         self.took_over = true;
-        if let Some((k, _)) = self.claude_keys.take() {
+        let planned = self.claude_keys.take().map(|(k, _)| k);
+        if let Some(k) = planned.or(self.sent_keys.take()) {
             self.release_keys = Some(k);
         }
-        if std::mem::take(&mut self.claude_buttons) != 0 {
-            self.release_mouse = self.claude_mouse.take();
+        let planned = if std::mem::take(&mut self.claude_buttons) != 0 { self.claude_mouse.take() } else { None };
+        if let Some(k) = planned.or(self.sent_mouse.take()) {
+            self.release_mouse = Some(k);
         }
         let now = Instant::now();
         if self.last_human.map_or(true, |t| now.duration_since(t) >= HUMAN_DEBOUNCE) {
@@ -188,19 +203,29 @@ impl<H: Hooks> Filter<H> {
         (act, Some(key))
     }
 
+    /// Record what a written report left Claude holding.
+    fn written(&mut self, sets: Sets) {
+        match sets {
+            Sets::Keys(k, true) => self.sent_keys = Some(k),
+            Sets::Keys(k, false) => self.sent_keys = self.sent_keys.filter(|s| *s != k),
+            Sets::Mouse(k, true) => self.sent_mouse = Some(k),
+            Sets::Mouse(k, false) => self.sent_mouse = self.sent_mouse.filter(|s| *s != k),
+        }
+    }
+
     /// After a human took over on report `at`: reports releasing what Claude
     /// held elsewhere (the human's own report already leaves it out on `at`).
     fn releases(&mut self, at: Option<Key>) -> Vec<Emit> {
         let mut out = Vec::new();
         if let Some(k) = self.release_keys.take().filter(|k| Some(*k) != at) {
             if let Ok(data) = self.kbd_report(k, &[]) {
-                out.push(Emit { ep: k.0, data });
+                out.push(Emit { ep: k.0, data, sets: Sets::Keys(k, false) });
             }
         }
         if let Some(k) = self.release_mouse.take().filter(|k| Some(*k) != at) {
             if let Some(l) = self.mouse.get(&k.0).and_then(|v| v.iter().find(|l| l.report_id == k.1)) {
                 let human = self.human_buttons.get(&k).copied().unwrap_or(0);
-                out.push(Emit { ep: k.0, data: encode_mouse(l, human, 0, 0, 0) });
+                out.push(Emit { ep: k.0, data: encode_mouse(l, human, 0, 0, 0), sets: Sets::Mouse(k, false) });
             }
         }
         out
@@ -328,7 +353,7 @@ impl<H: Hooks> Filter<H> {
                 }
                 if let Some((old, held)) = self.claude_keys.clone() {
                     if old != key && !held.is_empty() && ready(old.0) {
-                        out.push(Emit { ep: old.0, data: self.kbd_report(old, &[])? });
+                        out.push(Emit { ep: old.0, data: self.kbd_report(old, &[])?, sets: Sets::Keys(old, false) });
                         self.claude_keys = None;
                     }
                 }
@@ -338,7 +363,7 @@ impl<H: Hooks> Filter<H> {
                 if !ready(key.0) {
                     return Err("not ready: QEMU has not started this endpoint yet".into());
                 }
-                out.push(Emit { ep: key.0, data: self.kbd_report(key, &order)? });
+                out.push(Emit { ep: key.0, data: self.kbd_report(key, &order)?, sets: Sets::Keys(key, !set.is_empty()) });
                 self.claude_keys = if set.is_empty() { None } else { Some((key, order)) };
                 Ok(out)
             }
@@ -358,7 +383,7 @@ impl<H: Hooks> Filter<H> {
                 Ok(split_move(&l, dx, dy)
                     .into_iter()
                     .enumerate()
-                    .map(|(i, (sx, sy))| Emit { ep, data: encode_mouse(&l, human | buttons, sx, sy, if i == 0 { wheel } else { 0 }) })
+                    .map(|(i, (sx, sy))| Emit { ep, data: encode_mouse(&l, human | buttons, sx, sy, if i == 0 { wheel } else { 0 }), sets: Sets::Mouse((ep, l.report_id), buttons != 0) })
                     .collect())
             }
         }
@@ -416,6 +441,8 @@ where
         took_over: false,
         release_keys: None,
         release_mouse: None,
+        sent_keys: None,
+        sent_mouse: None,
         last_id: 0,
         next_id: 0,
     };
@@ -477,6 +504,7 @@ where
                             for e in filter.releases(at) {
                                 let id = filter.inject_id();
                                 qw.write_all(&interrupt_packet(id, e.ep, &e.data, state.ids64())).await?;
+                                filter.written(e.sets);
                             }
                         }
                     }
@@ -520,6 +548,9 @@ where
                     let id = filter.inject_id();
                     let bytes = interrupt_packet(id, emit.ep, &emit.data, state.ids64());
                     let r = qw.write_all(&bytes).await;
+                    if r.is_ok() {
+                        filter.written(emit.sets);
+                    }
                     let r = match r { Ok(()) => qw.flush().await, e => e };
                     if let Some(t) = reply {
                         let _ = t.send(r.as_ref().map(|_| ()).map_err(|e| e.to_string()));
@@ -965,6 +996,25 @@ mod tests {
         // The human types on 0x83: their report, then a release of Claude's key on 0x81.
         r.dev.write_all(&pkt(1, 0x83, &rep(0, &[0x06]))).await.unwrap();
         let got = drain(r).await;
+        assert_eq!(got, vec![(0x83, rep(0, &[0x06])), (0x81, rep(0, &[]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_release_drained_by_a_human_is_still_released() {
+        let mut r = irig(&[(0x81, boot()), (0x83, boot())], &[], &[0x81, 0x83]).await;
+        send(&r.tx, keys(&[0x04])).await.unwrap();
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x04]));
+        // Claude's release is planned and queued (paced), but not yet written...
+        let tx = r.tx.clone();
+        let rel = tokio::spawn(async move { send(&tx, keys(&[])).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // ...when the human types on the other endpoint and the queue is dropped.
+        r.dev.write_all(&pkt(1, 0x83, &rep(0, &[0x06]))).await.unwrap();
+        assert_eq!(rel.await.unwrap().unwrap_err(), "cancelled: human input");
+        let got = drain(r).await;
+        // Windows must still see Claude's key go up.
         assert_eq!(got, vec![(0x83, rep(0, &[0x06])), (0x81, rep(0, &[]))]);
     }
 
