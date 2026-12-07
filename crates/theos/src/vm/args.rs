@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 /// QMP control socket (Task 8's wrapper and `theos vm` talk to it).
 pub const QMP_SOCK: &str = "/run/theos/vm/qmp.sock";
+/// Second QMP monitor used only by the unit's ExecStop script. QMP serves one
+/// client per socket, so a stop during `theos vm dump` or vCPU pinning would
+/// otherwise fall back to SIGTERM (a hard power-off of Windows).
+pub const QMP_STOP_SOCK: &str = "/run/theos/vm/qmp-stop.sock";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PciDev {
@@ -98,6 +102,7 @@ pub fn qemu_args(c: &VmConfig, smbios: &[PathBuf], acpi_ids: Option<(String, Str
     a.p("-display", "none");
     a.p("-monitor", "none");
     a.p("-qmp", format!("unix:{QMP_SOCK},server=on,wait=off"));
+    a.p("-qmp", format!("unix:{QMP_STOP_SOCK},server=on,wait=off"));
     a.p("-rtc", "base=localtime");
 
     let mut machine = String::from("q35,accel=kvm,smm=on,kernel-irqchip=on");
@@ -178,8 +183,9 @@ pub fn qemu_args(c: &VmConfig, smbios: &[PathBuf], acpi_ids: Option<(String, Str
         a.p("-device", format!("virtio-net-pci,netdev=lan,mac={}", c.nic_mac));
     }
 
-    // fTPM passthrough.
-    a.p("-tpmdev", "passthrough,id=tpm0,path=/dev/tpm0");
+    // fTPM passthrough. TPM 2.0 has no sysfs `cancel` file (QEMU's default
+    // cancel path), so point it at /dev/null or QEMU refuses to start.
+    a.p("-tpmdev", "passthrough,id=tpm0,path=/dev/tpm0,cancel-path=/dev/null");
     a.p("-device", "tpm-tis,tpmdev=tpm0");
 
     a.0
@@ -258,7 +264,8 @@ mod tests {
     #[test]
     fn tpm_passthrough() {
         let s = argv(&cfg(true), None);
-        assert!(s.contains("passthrough,id=tpm0,path=/dev/tpm0"));
+        // TPM 2.0 has no sysfs cancel file; without cancel-path QEMU exits.
+        assert!(s.contains("-tpmdev passthrough,id=tpm0,path=/dev/tpm0,cancel-path=/dev/null"));
         assert!(s.contains("tpm-tis,tpmdev=tpm0"));
     }
 
@@ -283,7 +290,12 @@ mod tests {
     #[test]
     fn qmp_socket_present() {
         for st in [true, false] {
-            assert!(argv(&cfg(st), None).contains("-qmp unix:/run/theos/vm/qmp.sock,server=on,wait=off"));
+            let a = argv(&cfg(st), None);
+            assert!(a.contains("-qmp unix:/run/theos/vm/qmp.sock,server=on,wait=off"));
+            // A second monitor reserved for ExecStop, so a busy main QMP
+            // client (dump, pinning) can never force a SIGTERM power-off.
+            assert!(a.contains("-qmp unix:/run/theos/vm/qmp-stop.sock,server=on,wait=off"));
+            assert_eq!(a.matches("-qmp ").count(), 2);
         }
     }
 
