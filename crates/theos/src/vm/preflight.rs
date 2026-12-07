@@ -105,6 +105,8 @@ pub struct Part {
     pub name: String,
     /// `major:minor`, as in /proc/self/mountinfo.
     pub majmin: String,
+    /// Its sysfs directory (has `holders/`).
+    pub sys: PathBuf,
 }
 
 fn subdirs(d: &Path, prefix: &str) -> Result<Vec<(String, PathBuf)>> {
@@ -138,7 +140,7 @@ pub fn nvme_partitions(p: &Paths, pci: &str) -> Result<Vec<Part>> {
             for (name, path) in devs {
                 let f = path.join("dev");
                 let s = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
-                out.push(Part { name, majmin: s.trim().to_string() });
+                out.push(Part { name, majmin: s.trim().to_string(), sys: path });
             }
         }
     }
@@ -181,11 +183,25 @@ fn mounted(p: &Paths, parts: &[Part]) -> Result<Vec<String>> {
     Ok(hit)
 }
 
-/// Pids (other than ours) holding /dev/tpm0 or /dev/tpmrm0 open. Fails closed: only a vanished
-/// pid or fd (ENOENT) is ignored; any other unreadable entry (e.g. EACCES when not root) is an error.
+/// A /proc entry of a process that exited while we looked: ENOENT, or ESRCH from its fd dir.
+pub fn vanished(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Pids (other than ours) holding /dev/tpm0 or /dev/tpmrm0 open.
 fn tpm_holders(p: &Paths) -> Result<Vec<u32>> {
+    let t = [PathBuf::from("/dev/tpm0"), PathBuf::from("/dev/tpmrm0")];
+    let mut v: Vec<u32> = fd_holders(p, &t)?.into_iter().map(|(pid, _)| pid).collect();
+    v.dedup();
+    Ok(v)
+}
+
+/// (pid, target) for every process (other than ours) with one of `targets` open. Fails closed:
+/// only a vanished pid or fd is ignored; any other unreadable entry (e.g. EACCES when not root)
+/// is an error.
+fn fd_holders(p: &Paths, targets: &[PathBuf]) -> Result<Vec<(u32, PathBuf)>> {
     let me = std::process::id();
-    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let gone = vanished;
     let mut v = vec![];
     for e in std::fs::read_dir(&p.proc).with_context(|| format!("reading {}", p.proc.display()))? {
         let e = e?;
@@ -206,9 +222,10 @@ fn tpm_holders(p: &Paths) -> Result<Vec<u32>> {
                 Err(err) => return Err(err).with_context(|| format!("reading {}", fd.display())),
             };
             match std::fs::read_link(f.path()) {
-                Ok(t) if t == Path::new("/dev/tpm0") || t == Path::new("/dev/tpmrm0") => {
-                    v.push(pid);
-                    break;
+                Ok(t) if targets.contains(&t) => {
+                    if !v.contains(&(pid, t.clone())) {
+                        v.push((pid, t));
+                    }
                 }
                 Ok(_) => {}
                 Err(err) if gone(&err) => {}
@@ -218,6 +235,25 @@ fn tpm_holders(p: &Paths) -> Result<Vec<u32>> {
     }
     v.sort();
     Ok(v)
+}
+
+/// Who holds the disk: processes with one of its block devices open (/proc/*/fd), and devices
+/// stacked on it (sysfs `holders/`: dm, md, loop…). A missing `holders` dir cannot be verified,
+/// so it is an error.
+fn disk_holders(p: &Paths, parts: &[Part]) -> Result<Vec<String>> {
+    let mut found = vec![];
+    for x in parts {
+        let h = x.sys.join("holders");
+        for e in std::fs::read_dir(&h).with_context(|| format!("reading {}", h.display()))? {
+            let e = e.with_context(|| format!("reading {}", h.display()))?;
+            found.push(format!("{} is held by {}", x.name, e.file_name().to_string_lossy()));
+        }
+    }
+    let targets: Vec<PathBuf> = parts.iter().map(|x| Path::new("/dev").join(&x.name)).collect();
+    for (pid, t) in fd_holders(p, &targets)? {
+        found.push(format!("{} is open by pid {pid}", t.display()));
+    }
+    Ok(found)
 }
 
 /// Read-only hibernation check: first 4 bytes of `hiberfil.sys` via `ntfscat`. A missing file is clean.
@@ -302,6 +338,14 @@ pub fn preflight_checks(p: &Paths, nvme_pci: &str) -> Vec<Check> {
             Err(e) => check("mounts", false, format!("{e:#}")),
             Ok(m) if m.is_empty() => check("mounts", true, "nothing on the disk is mounted on the host"),
             Ok(m) => check("mounts", false, format!("{} is mounted on the host", m.join(", "))),
+        },
+    });
+    cs.push(match &found {
+        Err(e) => check("holders", false, unknown(e)),
+        Ok((parts, _)) => match disk_holders(p, parts) {
+            Err(e) => check("holders", false, format!("cannot verify nothing holds the disk: {e:#}")),
+            Ok(h) if h.is_empty() => check("holders", true, "no process or stacked device holds the disk"),
+            Ok(h) => check("holders", false, h.join("; ")),
         },
     });
     cs.push(match &found {
@@ -550,8 +594,9 @@ mod tests {
         let ns = root.join(format!("sys/bus/pci/devices/{PCI}/nvme/nvme0/nvme0n1"));
         fs::create_dir_all(&ns).unwrap();
         fs::write(ns.join("dev"), "259:0\n").unwrap();
+        fs::create_dir_all(ns.join("holders")).unwrap();
         for (p, mm) in [("nvme0n1p1", "259:1"), ("nvme0n1p3", "259:3"), ("nvme0n1p4", "259:4")] {
-            fs::create_dir_all(ns.join(p)).unwrap();
+            fs::create_dir_all(ns.join(p).join("holders")).unwrap();
             fs::write(ns.join(p).join("dev"), format!("{mm}\n")).unwrap();
         }
         fs::create_dir_all(root.join("dev")).unwrap();
@@ -773,8 +818,48 @@ mod tests {
         fs::write(d.path().join("proc/self/mountinfo"), "36 1 259:3 / /m rw - ntfs3 /dev/nvme0n1p3 rw\n").unwrap();
         let cs = preflight_checks(&p, PCI);
         let names: Vec<_> = cs.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["partitions", "mounts", "ntfs", "tpm"]);
-        assert!(!cs[1].ok && !cs[2].ok && cs[3].ok);
+        assert_eq!(names, ["partitions", "mounts", "holders", "ntfs", "tpm"]);
+        assert!(!cs[1].ok && cs[2].ok && !cs[3].ok && cs[4].ok);
+    }
+
+    #[test]
+    fn an_exited_process_is_not_an_error() {
+        // Reading /proc/<pid>/fd of a process that just exited gives ENOENT or ESRCH.
+        assert!(vanished(&std::io::Error::from_raw_os_error(libc::ESRCH)));
+        assert!(vanished(&std::io::Error::from_raw_os_error(libc::ENOENT)));
+        assert!(!vanished(&std::io::Error::from_raw_os_error(libc::EACCES)));
+    }
+
+    #[test]
+    fn an_open_nvme_block_device_refuses() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_disk(d.path());
+        let other = std::process::id() + 1;
+        fs::create_dir_all(d.path().join(format!("proc/{other}/fd"))).unwrap();
+        std::os::unix::fs::symlink("/dev/nvme0n1p4", d.path().join(format!("proc/{other}/fd/7"))).unwrap();
+        let cs = preflight_checks(&p, PCI);
+        let h = cs.iter().find(|c| c.name == "holders").unwrap();
+        assert!(!h.ok && h.detail.contains("nvme0n1p4") && h.detail.contains(&other.to_string()), "{h:?}");
+        assert!(preflight_with(&p, PCI).is_err());
+    }
+
+    #[test]
+    fn a_stacked_device_on_the_disk_refuses() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_disk(d.path());
+        preflight_with(&p, PCI).unwrap();
+        let ns = d.path().join(format!("sys/bus/pci/devices/{PCI}/nvme/nvme0/nvme0n1"));
+        fs::create_dir_all(ns.join("nvme0n1p3/holders/dm-0")).unwrap();
+        let cs = preflight_checks(&p, PCI);
+        let h = cs.iter().find(|c| c.name == "holders").unwrap();
+        assert!(!h.ok && h.detail.contains("dm-0") && h.detail.contains("nvme0n1p3"), "{h:?}");
+        // A whole-disk holder (e.g. a loop or md on nvme0n1) too.
+        fs::remove_dir(ns.join("nvme0n1p3/holders/dm-0")).unwrap();
+        fs::create_dir_all(ns.join("holders/md127")).unwrap();
+        assert!(preflight_with(&p, PCI).unwrap_err().to_string().contains("md127"));
+        // No holders directory at all: cannot verify, so refuse.
+        fs::remove_dir_all(ns.join("holders")).unwrap();
+        assert!(preflight_with(&p, PCI).is_err());
     }
 
     // ---- binding ----
