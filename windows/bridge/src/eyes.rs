@@ -9,8 +9,10 @@
 //!   stall the walk.
 //! * `Invoke`: a UIA pattern on the element at an index path.
 //! * `Cursor`: `GetCursorPos` (virtual-screen pixels; the process is per-monitor DPI aware).
-//! * `Foreground`: the image name of the process owning `GetForegroundWindow` (an error when
-//!   there is none, e.g. on the secure desktop: the host then refuses input, fail closed).
+//! * `Foreground`: the image name of the process owning `GetForegroundWindow`, looked up in a
+//!   Toolhelp process snapshot by pid, so no handle is ever opened to the process (a game's
+//!   anti-cheat may watch for that). An error when there is no foreground window (e.g. the
+//!   secure desktop) or the pid isn't in the snapshot: the host then refuses input (fail closed).
 
 use anyhow::{anyhow, bail, Context, Result};
 use deskcompanion::{clamp_depth, downscale, exe_name, parse_path, png_fits, role_name, smaller_scale, walk, MIN_SCALE, WALK_DEADLINE};
@@ -26,7 +28,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 
 /// A tree larger than this is cut off (`"truncated": true` on the root).
@@ -61,16 +63,23 @@ fn foreground() -> Result<EyesResp> {
     if pid == 0 {
         bail!("the foreground window has no process");
     }
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? };
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    let r = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) };
-    unsafe {
-        let _ = CloseHandle(h);
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? };
+    let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut found = None;
+    let mut ok = unsafe { Process32FirstW(snap, &mut e) }.is_ok();
+    while ok {
+        if e.th32ProcessID == pid {
+            let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            found = Some(String::from_utf16_lossy(&e.szExeFile[..n]));
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut e) }.is_ok();
     }
-    r?;
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    Ok(EyesResp::Foreground { exe: exe_name(&path).context("empty image name")? })
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    let name = found.with_context(|| format!("foreground pid {pid} is not in the process snapshot"))?;
+    Ok(EyesResp::Foreground { exe: exe_name(&name).context("empty image name")? })
 }
 
 // ── Screenshots ─────────────────────────────────────────────────────────────
