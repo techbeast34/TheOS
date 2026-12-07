@@ -15,9 +15,9 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
-use crate::relay::{Cmd, Inject};
+use crate::relay::{Cmd, Inject, CANCELLED};
 
 /// How long a key stays down, in ms (uniform).
 pub const HOLD_MS: (u64, u64) = (40, 90);
@@ -230,22 +230,45 @@ pub struct Driver {
     tx: mpsc::Sender<Inject>,
     rng: Rng,
     buttons: u8,
+    /// The relay's cancel epoch (bumped on every real human report).
+    cancel: Option<watch::Receiver<u64>>,
+    /// The epoch the running request began at.
+    epoch: Option<u64>,
 }
 
 impl Driver {
     pub fn new(tx: mpsc::Sender<Inject>, rng: Rng) -> Driver {
-        Driver { tx, rng, buttons: 0 }
+        Driver { tx, rng, buttons: 0, cancel: None, epoch: None }
+    }
+
+    /// Stop a request as soon as a human touches the device: its later
+    /// commands are refused by the relay, and its waits end early.
+    pub fn cancel_on(mut self, rx: watch::Receiver<u64>) -> Driver {
+        self.cancel = Some(rx);
+        self
     }
 
     async fn send(&mut self, cmd: Cmd) -> Result<(), String> {
         let (r, rx) = oneshot::channel();
-        self.tx.send(Inject { cmd, reply: Some(r) }).await.map_err(|_| "relay is gone")?;
+        self.tx.send(Inject { cmd, reply: Some(r), epoch: self.epoch }).await.map_err(|_| "relay is gone")?;
         rx.await.map_err(|_| "relay is gone")?
     }
 
-    async fn hold(&mut self) {
+    /// Sleep `d`, or fail at once with [`CANCELLED`] when a human takes over.
+    async fn wait(&mut self, d: Duration) -> Result<(), String> {
+        let (Some(rx), Some(e)) = (self.cancel.as_mut(), self.epoch) else {
+            tokio::time::sleep(d).await;
+            return Ok(());
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(d) => Ok(()),
+            _ = rx.wait_for(|v| *v != e) => Err(CANCELLED.into()),
+        }
+    }
+
+    async fn hold(&mut self) -> Result<(), String> {
         let d = self.rng.between(HOLD_MS);
-        tokio::time::sleep(d).await;
+        self.wait(d).await
     }
 
     /// Press `keys` in order, hold, release in reverse.
@@ -259,10 +282,12 @@ impl Driver {
         for k in keys {
             set.insert(*k);
             res = self.send(Cmd::Keys(set.clone())).await;
+            if res.is_ok() {
+                res = self.hold().await;
+            }
             if res.is_err() {
                 break;
             }
-            self.hold().await;
         }
         if res.is_ok() {
             for (i, k) in keys.iter().enumerate().rev() {
@@ -272,7 +297,10 @@ impl Driver {
                     break;
                 }
                 if i > 0 {
-                    self.hold().await;
+                    res = self.hold().await;
+                    if res.is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -288,6 +316,15 @@ impl Driver {
     }
 
     pub async fn run(&mut self, req: Req) -> Result<(), String> {
+        self.epoch = self.cancel.as_ref().map(|rx| *rx.borrow());
+        let r = self.run_req(req).await;
+        if matches!(&r, Err(e) if e == CANCELLED) {
+            self.buttons = 0; // the relay released them
+        }
+        r
+    }
+
+    async fn run_req(&mut self, req: Req) -> Result<(), String> {
         match req {
             Req::Chord(k) => self.chord(&k).await,
             Req::Text(t) => {
@@ -296,7 +333,7 @@ impl Driver {
                     let (u, shift) = char_usage(c).ok_or_else(|| format!("cannot type {c:?}"))?;
                     if !first {
                         let g = self.rng.between(GAP_MS);
-                        tokio::time::sleep(g).await;
+                        self.wait(g).await?;
                     }
                     first = false;
                     if shift {
@@ -315,7 +352,11 @@ impl Driver {
                     self.mouse(0, 0, 0).await?;
                 }
                 if act == "click" {
-                    self.hold().await;
+                    if let Err(e) = self.hold().await {
+                        self.buttons &= !m;
+                        let _ = self.mouse(0, 0, 0).await; // refused when cancelled: the relay already released it
+                        return Err(e);
+                    }
                 }
                 if act != "down" {
                     self.buttons &= !m;
@@ -327,7 +368,7 @@ impl Driver {
                 let w: i8 = if n >= 0 { 1 } else { -1 };
                 for i in 0..n.abs() {
                     if i > 0 {
-                        self.hold().await;
+                        self.hold().await?;
                     }
                     self.mouse(0, 0, w).await?;
                 }

@@ -195,7 +195,13 @@ fn bits(report: &[u8], bit: usize, size: usize) -> Option<u32> {
 /// Usage ids held down in `report` (wire bytes, including any id byte).
 /// Returns an empty set if the id does not match or the report is too short.
 pub fn pressed(layout: &KbdLayout, report: &[u8]) -> BTreeSet<u8> {
-    let mut out = BTreeSet::new();
+    pressed_order(layout, report).into_iter().collect()
+}
+
+/// Like [`pressed`], in report order: bitmap keys first, then the array
+/// slots as the device filled them (its slot order is kept when merging).
+pub fn pressed_order(layout: &KbdLayout, report: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
     let body = match layout.report_id {
         Some(id) => {
             if report.first() != Some(&id) {
@@ -211,7 +217,9 @@ pub fn pressed(layout: &KbdLayout, report: &[u8]) -> BTreeSet<u8> {
                 for k in 0..count {
                     let u = first as usize + k;
                     if u != 0 && u <= 0xFF && bits(body, bit + k, 1) == Some(1) {
-                        out.insert(u as u8);
+                        if !out.contains(&(u as u8)) {
+                            out.push(u as u8);
+                        }
                     }
                 }
             }
@@ -225,7 +233,9 @@ pub fn pressed(layout: &KbdLayout, report: &[u8]) -> BTreeSet<u8> {
                     let u = first as i32 + (v - logical_min);
                     // 0 = none, 1..=3 = rollover/error codes
                     if (4..=0xFF).contains(&u) {
-                        out.insert(u as u8);
+                        if !out.contains(&(u as u8)) {
+                            out.push(u as u8);
+                        }
                     }
                 }
             }
@@ -243,14 +253,22 @@ pub fn release_all(layout: &KbdLayout) -> Vec<u8> {
     r
 }
 
-/// Encode a keyboard report holding exactly `keys` (inverse of [`pressed`]).
-/// Keys that a bitmap field covers go there; the rest fill the first array
-/// field that can represent them, in ascending usage order. Errors when an
-/// array overflows or a key has no field.
+/// Encode a keyboard report holding exactly `keys` (inverse of [`pressed`]),
+/// array keys in ascending usage order. See [`encode_seq`].
 pub fn encode(layout: &KbdLayout, keys: &BTreeSet<u8>) -> Result<Vec<u8>> {
+    encode_seq(layout, &keys.iter().copied().collect::<Vec<_>>())
+}
+
+/// Encode a keyboard report holding exactly `keys`. Keys that a bitmap field
+/// covers go there; the rest fill the first array field that can represent
+/// them, in the order given (a real keyboard fills slots in press order, so a
+/// merged report must not sort them). Duplicates are placed once. Errors when
+/// an array overflows or a key has no field.
+pub fn encode_seq(layout: &KbdLayout, keys: &[u8]) -> Result<Vec<u8>> {
     let mut body = vec![0u8; layout.len - layout.report_id.is_some() as usize];
     let mut rest: Vec<u8> = Vec::new();
-    for &k in keys {
+    let mut seen = BTreeSet::new();
+    for &k in keys.iter().filter(|k| seen.insert(**k)) {
         let mut placed = false;
         for f in &layout.fields {
             if let Field::Bitmap { bit, count, first } = *f {
@@ -666,6 +684,19 @@ mod tests {
         assert_eq!(encode_mouse(m, 0, 1, 2, 3).len(), m.len);
         let both = m.or_buttons(&encode_mouse(m, 0b01, 5, 0, 0), 0b10);
         assert_eq!(m.buttons_of(&both), 0b11);
+    }
+
+    #[test]
+    fn array_slots_keep_the_given_order() {
+        // Sorting the array slots by usage would be a fingerprint: keep order.
+        let l = &parse_report_descriptor(APEX_BOOT)[0];
+        let r = encode_seq(l, &[0x10, 0xE1, 0x05, 0x04]).unwrap();
+        assert_eq!(r, vec![0x02, 0, 0x10, 0x05, 0x04, 0, 0, 0]);
+        assert_eq!(pressed_order(l, &r), vec![0xE1, 0x10, 0x05, 0x04]);
+        // Duplicates are placed once.
+        assert_eq!(encode_seq(l, &[0x10, 0x10]).unwrap(), vec![0, 0, 0x10, 0, 0, 0, 0, 0]);
+        // encode() (a set) is still ascending.
+        assert_eq!(encode(l, &set(&[0x10, 0x05])).unwrap(), vec![0, 0, 0x05, 0x10, 0, 0, 0, 0]);
     }
 
     #[test]

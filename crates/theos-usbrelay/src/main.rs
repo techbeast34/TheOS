@@ -52,6 +52,7 @@ struct Cli {
 
 /// Where the control socket's commands go: the current VM session, if any.
 type Slot = Arc<StdMutex<Option<mpsc::Sender<Inject>>>>;
+type Cancel = Arc<tokio::sync::watch::Sender<u64>>;
 
 #[derive(Subcommand)]
 enum Sub {
@@ -82,6 +83,8 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut store = DescStore::new(cli.state_dir.clone());
     let slot: Slot = Arc::default();
+    // Cancel epoch: every real human report bumps it; Claude's driver stops on a change.
+    let cancel = Arc::new(tokio::sync::watch::channel(0u64).0);
     let control = match &cli.control {
         Some(path) => {
             let l = bind_control(path, cli.control_group.as_deref())?;
@@ -105,14 +108,14 @@ async fn run(cli: Cli, listen: PathBuf) -> Result<()> {
                 }
             });
             let rng = cli.seed.map_or_else(Rng::from_clock, Rng::new);
-            let d = Arc::new(tokio::sync::Mutex::new(Driver::new(tx, rng)));
+            let d = Arc::new(tokio::sync::Mutex::new(Driver::new(tx, rng).cancel_on(cancel.subscribe())));
             Some(tokio::spawn(serve_control(l, d)))
         }
         None => None,
     };
 
     tokio::select! {
-        r = serve(&cli, &listener, &hooks, &mut store, &slot) => { eprintln!("theos-usbrelay: stopped: {r:?}"); }
+        r = serve(&cli, &listener, &hooks, &mut store, &slot, &cancel) => { eprintln!("theos-usbrelay: stopped: {r:?}"); }
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
@@ -170,7 +173,7 @@ async fn acquire(cli: &Cli, store: &mut DescStore, hooks: &BusHooks, last: &mut 
     }
 }
 
-async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut DescStore, slot: &Slot) -> Result<()> {
+async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut DescStore, slot: &Slot, cancel: &Cancel) -> Result<()> {
     let mut last: Option<(u16, u16)> = None;
     let mut fails = 0u32;
     loop {
@@ -191,7 +194,7 @@ async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut
             hooks.vm_usb("USB device attached to VM", &format!("{:04x}:{:04x} on port {}", dev.vid, dev.pid, cli.port), dev.vid, dev.pid, "attached");
             last = Some((dev.vid, dev.pid));
         }
-        let ok = match session(cli, &dev, qemu, hooks.clone(), slot).await {
+        let ok = match session(cli, &dev, qemu, hooks.clone(), slot, cancel).await {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("theos-usbrelay: session ended: {e:#}");
@@ -213,7 +216,7 @@ async fn serve(cli: &Cli, listener: &UnixListener, hooks: &BusHooks, store: &mut
     }
 }
 
-async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: BusHooks, slot: &Slot) -> Result<()> {
+async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: BusHooks, slot: &Slot, cancel: &Cancel) -> Result<()> {
     // usbredirect connects out (--to), so we listen first: no race on startup.
     let tcp = TcpListener::bind("127.0.0.1:0").await?;
     let addr = tcp.local_addr()?;
@@ -228,6 +231,7 @@ async fn session(cli: &Cli, dev: &UsbDev, qemu: tokio::net::UnixStream, hooks: B
         mouse: dev.mouse_layouts(),
         pace: dev.intervals.clone(),
         inject: cli.control.is_some().then_some(rx),
+        cancel: Some(cancel.clone()),
     };
     if cli.control.is_some() {
         *slot.lock().unwrap() = Some(tx);

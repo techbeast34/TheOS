@@ -5,6 +5,11 @@
 //! same endpoint, the same report layout, merged with what the human holds.
 //! The QEMU-bound writer is one place (`to_qemu`), so a real packet and an
 //! injected one never interleave mid-packet.
+//!
+//! A human always wins: any real report from the device (and the pause chord)
+//! cancels Claude's running request (the cancel epoch moves on, so its later
+//! commands are refused), drops the injected reports still queued, and
+//! releases the keys and buttons Claude held.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -12,10 +17,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::hid::{self, encode, encode_mouse, pressed, release_all, split_move, KbdLayout, MouseLayout};
+use crate::hid::{self, encode_mouse, encode_seq, pressed_order, release_all, split_move, KbdLayout, MouseLayout};
 use crate::proto::{interrupt_packet, interrupt_payload, Framer, IdState, Side};
 
 /// Minimum spacing between `human_input()` calls.
@@ -51,10 +56,16 @@ pub enum Cmd {
     Mouse { buttons: u8, dx: i32, dy: i32, wheel: i8 },
 }
 
+/// The refusal for a command whose request a human interrupted.
+pub const CANCELLED: &str = "cancelled: human input";
+
 /// A command plus where to say how it went: `Err` carries the refusal.
 pub struct Inject {
     pub cmd: Cmd,
     pub reply: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    /// The cancel epoch the request began at; refused once a human report has
+    /// moved the epoch past it. `None`: not checked.
+    pub epoch: Option<u64>,
 }
 
 /// Everything beyond plain relaying. `Default` = no injection.
@@ -65,6 +76,8 @@ pub struct Extra {
     /// Minimum spacing of injected mouse steps per endpoint (the endpoint's interval).
     pub pace: HashMap<u8, Duration>,
     pub inject: Option<mpsc::Receiver<Inject>>,
+    /// Bumped on every real human report (see the module doc); the driver watches it.
+    pub cancel: Option<Arc<watch::Sender<u64>>>,
 }
 
 type Key = (u8, Option<u8>);
@@ -87,15 +100,24 @@ struct Filter<H> {
     last_human: Option<Instant>,
     last_pause: Option<Instant>,
     hooks: H,
-    /// Keys Windows currently believes the human holds (after the pause filter).
-    shown: HashMap<Key, BTreeSet<u8>>,
+    /// Keys Windows currently believes the human holds (after the pause
+    /// filter), in the device's own slot order.
+    shown: HashMap<Key, Vec<u8>>,
     /// Buttons the human holds, per mouse (endpoint, report id).
     human_buttons: HashMap<Key, u8>,
     /// The keyboard (endpoint, report id) the human used last.
     last_kbd: Option<Key>,
-    /// Claude's held keys and where they were sent.
-    claude_keys: Option<(Key, BTreeSet<u8>)>,
+    /// Claude's held keys (in press order) and where they were sent.
+    claude_keys: Option<(Key, Vec<u8>)>,
     claude_buttons: u8,
+    /// Where Claude's buttons were sent.
+    claude_mouse: Option<Key>,
+    cancel: Option<Arc<watch::Sender<u64>>>,
+    /// A human report took over: Claude's queued reports must be dropped.
+    took_over: bool,
+    /// What Claude held when a human took over, still to be released.
+    release_keys: Option<Key>,
+    release_mouse: Option<Key>,
     /// Highest device interrupt id seen, and the private counter of injected ids.
     last_id: u64,
     next_id: u64,
@@ -118,7 +140,19 @@ fn is_pause_set(s: &BTreeSet<u8>) -> bool {
 }
 
 impl<H: Hooks> Filter<H> {
+    /// A real report from the device: the human takes over (every time), and
+    /// the hook is told (debounced).
     fn human(&mut self) {
+        if let Some(c) = &self.cancel {
+            c.send_modify(|e| *e += 1);
+        }
+        self.took_over = true;
+        if let Some((k, _)) = self.claude_keys.take() {
+            self.release_keys = Some(k);
+        }
+        if std::mem::take(&mut self.claude_buttons) != 0 {
+            self.release_mouse = self.claude_mouse.take();
+        }
         let now = Instant::now();
         if self.last_human.map_or(true, |t| now.duration_since(t) >= HUMAN_DEBOUNCE) {
             self.last_human = Some(now);
@@ -134,42 +168,50 @@ impl<H: Hooks> Filter<H> {
         self.next_id - 1
     }
 
-    fn handle(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> Action {
+    /// One real interrupt report. Returns what to do with it, plus the report
+    /// key it was for (when it was a keyboard or mouse report).
+    fn handle(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> (Action, Option<Key>) {
         self.last_id = self.last_id.max(id);
         if self.mouse.contains_key(&ep) {
             // A combo endpoint (report ids) may carry keyboard reports too: only
             // real mouse reports stop here, the rest go on to the pause filter.
-            if let Some(a) = self.handle_mouse(ep, data, id, ids64) {
+            if let Some(a) = self.handle_mouse(ep, data) {
                 return a;
             }
         }
         let (act, seen) = self.handle_kbd(ep, data, id, ids64);
-        let Some((key, human_set)) = seen else { return act };
-        self.shown.insert(key, human_set.clone());
-        if !self.kbd_layout(key).is_some_and(|l| !l.fields.is_empty()) {
-            return act;
+        let Some((key, human_keys)) = seen else { return (act, None) };
+        self.shown.insert(key, human_keys);
+        if self.kbd_layout(key).is_some_and(|l| !l.fields.is_empty()) {
+            self.last_kbd = Some(key);
         }
-        self.last_kbd = Some(key);
-        // Claude holds keys on this report: a human report must not drop them.
-        if let (Action::Forward, Some((ck, held))) = (&act, &self.claude_keys) {
-            if *ck == key {
-                let merged: BTreeSet<u8> = human_set.union(held).copied().collect();
-                if !is_pause_set(&merged) {
-                    if let Some(r) = self.kbd_layout(key).and_then(|l| encode(l, &merged).ok()) {
-                        return Action::Replace(interrupt_packet(id, ep, &r, ids64));
-                    }
-                }
+        (act, Some(key))
+    }
+
+    /// After a human took over on report `at`: reports releasing what Claude
+    /// held elsewhere (the human's own report already leaves it out on `at`).
+    fn releases(&mut self, at: Option<Key>) -> Vec<Emit> {
+        let mut out = Vec::new();
+        if let Some(k) = self.release_keys.take().filter(|k| Some(*k) != at) {
+            if let Ok(data) = self.kbd_report(k, &[]) {
+                out.push(Emit { ep: k.0, data });
             }
         }
-        act
+        if let Some(k) = self.release_mouse.take().filter(|k| Some(*k) != at) {
+            if let Some(l) = self.mouse.get(&k.0).and_then(|v| v.iter().find(|l| l.report_id == k.1)) {
+                let human = self.human_buttons.get(&k).copied().unwrap_or(0);
+                out.push(Emit { ep: k.0, data: encode_mouse(l, human, 0, 0, 0) });
+            }
+        }
+        out
     }
 
     fn kbd_layout(&self, key: Key) -> Option<&KbdLayout> {
         self.layouts.get(&key.0)?.iter().find(|l| l.report_id == key.1)
     }
 
-    /// The pause filter. Also returns the key and the set Windows will see from the human.
-    fn handle_kbd(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> (Action, Option<(Key, BTreeSet<u8>)>) {
+    /// The pause filter. Also returns the key and the keys (in slot order) Windows will see from the human.
+    fn handle_kbd(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> (Action, Option<(Key, Vec<u8>)>) {
         if !self.layouts.contains_key(&ep) {
             return (Action::Forward, None);
         }
@@ -184,19 +226,20 @@ impl<H: Hooks> Filter<H> {
             return (Action::Forward, None);
         };
         let key = (ep, layout.report_id);
-        let now = pressed(layout, data);
+        let order = pressed_order(layout, data);
+        let now: BTreeSet<u8> = order.iter().copied().collect();
         let st = self.eps.entry(key).or_default();
         let prev = std::mem::replace(&mut st.prev, now.clone());
 
         if st.suppressing {
             if now.contains(&ESC) || now.contains(&LGUI) || now.contains(&RGUI) {
-                return (Action::Drop, Some((key, BTreeSet::new())));
+                return (Action::Drop, Some((key, Vec::new())));
             }
             st.suppressing = false;
             if !self.eps.values().any(|s| s.suppressing) {
                 self.chord_active = false;
             }
-            return (Action::Forward, Some((key, now)));
+            return (Action::Forward, Some((key, order)));
         }
 
         let gui = now.contains(&LGUI) || now.contains(&RGUI);
@@ -211,29 +254,24 @@ impl<H: Hooks> Filter<H> {
                     self.hooks.pause();
                 }
             }
-            return (Action::Replace(rel), Some((key, BTreeSet::new())));
+            return (Action::Replace(rel), Some((key, Vec::new())));
         }
-        (Action::Forward, Some((key, now)))
+        (Action::Forward, Some((key, order)))
     }
 
-    /// `None`: not a mouse report (wrong id or length).
-    fn handle_mouse(&mut self, ep: u8, data: &[u8], id: u64, ids64: bool) -> Option<Action> {
+    /// `None`: not a mouse report (wrong id or length). The human's report
+    /// goes through unchanged: Claude's buttons were released by `human()`.
+    fn handle_mouse(&mut self, ep: u8, data: &[u8]) -> Option<(Action, Option<Key>)> {
         let layouts = &self.mouse[&ep];
         let first = data.first().copied();
         let l = layouts.iter().find(|l| l.report_id.is_none() || l.report_id == first)?;
         if data.len() != l.len {
             return None;
         }
+        let (key, held) = ((ep, l.report_id), l.buttons_of(data));
         self.human();
-        let l = &self.mouse[&ep].iter().find(|l| l.report_id.is_none() || l.report_id == first)?.clone();
-        let held = l.buttons_of(data);
-        let key = (ep, l.report_id);
         self.human_buttons.insert(key, held);
-        if self.claude_buttons != 0 {
-            let merged = l.or_buttons(data, self.claude_buttons);
-            return Some(Action::Replace(interrupt_packet(id, ep, &merged, ids64)));
-        }
-        Some(Action::Forward)
+        Some((Action::Forward, Some(key)))
     }
 
     /// Boot-style layout (modifier bitmap + key array) on the lowest endpoint,
@@ -251,14 +289,20 @@ impl<H: Hooks> Filter<H> {
             .or_else(|| eps.iter().find_map(|e| self.layouts[e].iter().find(fields).map(|l| (*e, l.report_id))))
     }
 
-    fn kbd_report(&self, key: Key, claude: &BTreeSet<u8>) -> Result<Vec<u8>, String> {
+    /// The report for `key` with the human's keys in their slot order, then
+    /// Claude's in press order (sorting slots would be a fingerprint).
+    fn kbd_report(&self, key: Key, claude: &[u8]) -> Result<Vec<u8>, String> {
         let layout = self.kbd_layout(key).ok_or("not injectable")?;
         let mut keys = self.shown.get(&key).cloned().unwrap_or_default();
-        keys.extend(claude.iter().copied());
-        if is_pause_set(&keys) {
+        for k in claude {
+            if !keys.contains(k) {
+                keys.push(*k);
+            }
+        }
+        if is_pause_set(&keys.iter().copied().collect()) {
             return Err("refused: would form the pause chord (Super+Escape)".into());
         }
-        encode(layout, &keys).map_err(|e| e.to_string())
+        encode_seq(layout, &keys).map_err(|e| e.to_string())
     }
 
     /// Plan the reports for one command. `ready(ep)`: QEMU has started
@@ -274,9 +318,17 @@ impl<H: Hooks> Filter<H> {
                     Some(k) => k,
                     None => self.default_kbd().ok_or("not injectable")?,
                 };
+                // Claude's keys in press order: still-held ones keep their place, new ones go last.
+                let mut order: Vec<u8> = self.claude_keys.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                order.retain(|k| set.contains(k));
+                for k in &set {
+                    if !order.contains(k) {
+                        order.push(*k);
+                    }
+                }
                 if let Some((old, held)) = self.claude_keys.clone() {
                     if old != key && !held.is_empty() && ready(old.0) {
-                        out.push(Emit { ep: old.0, data: self.kbd_report(old, &BTreeSet::new())? });
+                        out.push(Emit { ep: old.0, data: self.kbd_report(old, &[])? });
                         self.claude_keys = None;
                     }
                 }
@@ -286,8 +338,8 @@ impl<H: Hooks> Filter<H> {
                 if !ready(key.0) {
                     return Err("not ready: QEMU has not started this endpoint yet".into());
                 }
-                out.push(Emit { ep: key.0, data: self.kbd_report(key, &set)? });
-                self.claude_keys = if set.is_empty() { None } else { Some((key, set)) };
+                out.push(Emit { ep: key.0, data: self.kbd_report(key, &order)? });
+                self.claude_keys = if set.is_empty() { None } else { Some((key, order)) };
                 Ok(out)
             }
             Cmd::Mouse { buttons, dx, dy, wheel } => {
@@ -302,6 +354,7 @@ impl<H: Hooks> Filter<H> {
                 }
                 let human = self.human_buttons.get(&(ep, l.report_id)).copied().unwrap_or(0);
                 self.claude_buttons = buttons;
+                self.claude_mouse = (buttons != 0).then_some((ep, l.report_id));
                 Ok(split_move(&l, dx, dy)
                     .into_iter()
                     .enumerate()
@@ -344,7 +397,7 @@ where
     let (mut dr, mut dw) = split(dev);
     let mut q_framer = Framer::new(state.clone(), Side::Qemu);
     let mut d_framer = Framer::new(state.clone(), Side::Dev);
-    let Extra { mouse, pace, inject: mut rx } = extra;
+    let Extra { mouse, pace, inject: mut rx, cancel } = extra;
     let mut filter = Filter {
         layouts,
         mouse,
@@ -358,6 +411,11 @@ where
         last_kbd: None,
         claude_keys: None,
         claude_buttons: 0,
+        claude_mouse: None,
+        cancel,
+        took_over: false,
+        release_keys: None,
+        release_mouse: None,
         last_id: 0,
         next_id: 0,
     };
@@ -400,14 +458,26 @@ where
                         return Ok::<(), anyhow::Error>(());
                     }
                     for p in d_framer.push(&buf[..n]).map_err(|e| anyhow!(e))? {
-                        let act = match interrupt_payload(&p) {
+                        let (act, at) = match interrupt_payload(&p) {
                             Some((ep, data)) => filter.handle(ep, data, p.hdr.id, state.ids64()),
-                            None => Action::Forward,
+                            None => (Action::Forward, None),
                         };
                         match act {
                             Action::Forward => qw.write_all(&p.raw).await?,
                             Action::Drop => {}
                             Action::Replace(b) => qw.write_all(&b).await?,
+                        }
+                        if std::mem::take(&mut filter.took_over) {
+                            // The human's hands win: nothing queued of Claude's goes out.
+                            for q in pending.drain(..) {
+                                if let Some(r) = q.reply {
+                                    let _ = r.send(Err(CANCELLED.into()));
+                                }
+                            }
+                            for e in filter.releases(at) {
+                                let id = filter.inject_id();
+                                qw.write_all(&interrupt_packet(id, e.ep, &e.data, state.ids64())).await?;
+                            }
                         }
                     }
                     qw.flush().await?;
@@ -419,7 +489,12 @@ where
                     }
                 } => {
                     let ready = |ep: u8| started.lock().unwrap().contains(&ep);
-                    match filter.inject(inj.cmd, &ready) {
+                    let stale = match (inj.epoch, &filter.cancel) {
+                        (Some(e), Some(c)) => e < *c.borrow(),
+                        _ => false,
+                    };
+                    let planned = if stale { Err(CANCELLED.to_string()) } else { filter.inject(inj.cmd, &ready) };
+                    match planned {
                         Err(e) => {
                             if let Some(r) = inj.reply {
                                 let _ = r.send(Err(e));
@@ -776,6 +851,7 @@ mod tests {
         qemu: DuplexStream,
         dev: DuplexStream,
         tx: mpsc::Sender<Inject>,
+        cancel: Arc<tokio::sync::watch::Sender<u64>>,
         h: tokio::task::JoinHandle<Result<()>>,
     }
 
@@ -792,7 +868,8 @@ mod tests {
         for (e, l) in mouse {
             m.entry(*e).or_default().push(l.clone());
         }
-        let extra = Extra { mouse: m, pace: HashMap::from([(0x82u8, Duration::from_micros(125))]), inject: Some(rx) };
+        let cancel = Arc::new(tokio::sync::watch::channel(0u64).0);
+        let extra = Extra { mouse: m, pace: HashMap::from([(0x82u8, Duration::from_micros(125))]), inject: Some(rx), cancel: Some(cancel.clone()) };
         let h = tokio::spawn(relay_inject(qa, db, layouts, extra, Rec::default()));
         for ep in started {
             let mut p = START_INTERRUPT_RECEIVING.to_le_bytes().to_vec();
@@ -803,12 +880,32 @@ mod tests {
             let mut got = vec![0u8; p.len()];
             dev.read_exact(&mut got).await.unwrap(); // the relay has seen it
         }
-        IRig { qemu, dev, tx, h }
+        IRig { qemu, dev, tx, cancel, h }
     }
     async fn send(tx: &mpsc::Sender<Inject>, cmd: Cmd) -> std::result::Result<(), String> {
+        send_at(tx, cmd, None).await
+    }
+    /// Send as part of a request that began at cancel epoch `epoch`.
+    async fn send_at(tx: &mpsc::Sender<Inject>, cmd: Cmd, epoch: Option<u64>) -> std::result::Result<(), String> {
         let (r, rx) = oneshot::channel();
-        tx.send(Inject { cmd, reply: Some(r) }).await.unwrap();
+        tx.send(Inject { cmd, reply: Some(r), epoch }).await.unwrap();
         rx.await.unwrap()
+    }
+    /// Everything QEMU got after the device closed, as (ep, data) interrupt packets.
+    async fn drain(mut r: IRig) -> Vec<(u8, Vec<u8>)> {
+        r.dev.shutdown().await.unwrap();
+        r.h.await.unwrap().unwrap();
+        let mut out = Vec::new();
+        r.qemu.read_to_end(&mut out).await.unwrap();
+        let mut v = Vec::new();
+        let mut i = 0;
+        while i < out.len() {
+            let len = u32::from_le_bytes(out[i + 4..i + 8].try_into().unwrap()) as usize;
+            let body = &out[i + 12..i + 12 + len];
+            v.push((body[0], body[4..].to_vec()));
+            i += 12 + len;
+        }
+        v
     }
     fn keys(k: &[u8]) -> Cmd {
         Cmd::Keys(k.iter().copied().collect())
@@ -843,16 +940,96 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn human_report_while_claude_holds_keeps_claude_key() {
+    async fn human_report_releases_claude_keys_and_cancels() {
         let mut r = irig(&[(0x81, boot())], &[], &[0x81]).await;
-        send(&r.tx, keys(&[0x04])).await.unwrap();
+        let e = *r.cancel.borrow();
+        send_at(&r.tx, keys(&[0x04]), Some(e)).await.unwrap();
         assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x04]));
+        // The human's report goes through as is: Claude's key is gone from it.
         r.dev.write_all(&pkt(1, 0x81, &rep(SHIFT, &[]))).await.unwrap();
-        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(SHIFT, &[0x04]));
-        send(&r.tx, keys(&[])).await.unwrap();
         assert_eq!(read_pkt(&mut r.qemu).await.2, rep(SHIFT, &[]));
-        r.dev.write_all(&pkt(2, 0x81, &rep(0, &[]))).await.unwrap();
-        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[]));
+        // The request that was running is over.
+        assert!(*r.cancel.borrow() > e);
+        assert_eq!(send_at(&r.tx, keys(&[0x04, 0x05]), Some(e)).await.unwrap_err(), "cancelled: human input");
+        // A new request (current epoch) may inject again.
+        send_at(&r.tx, keys(&[0x05]), Some(*r.cancel.borrow())).await.unwrap();
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(SHIFT, &[0x05]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_report_on_another_endpoint_releases_claude_keys_there() {
+        let mut r = irig(&[(0x81, boot()), (0x83, boot())], &[], &[0x81, 0x83]).await;
+        send(&r.tx, keys(&[0x04])).await.unwrap();
+        let (_, ep, d) = read_pkt(&mut r.qemu).await;
+        assert_eq!((ep, d), (0x81, rep(0, &[0x04])));
+        // The human types on 0x83: their report, then a release of Claude's key on 0x81.
+        r.dev.write_all(&pkt(1, 0x83, &rep(0, &[0x06]))).await.unwrap();
+        let got = drain(r).await;
+        assert_eq!(got, vec![(0x83, rep(0, &[0x06])), (0x81, rep(0, &[]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn merged_report_keeps_human_slot_order_then_claude_press_order() {
+        let mut r = irig(&[(0x81, boot())], &[], &[0x81]).await;
+        // The human holds two keys in a non-ascending slot order.
+        r.dev.write_all(&pkt(1, 0x81, &rep(0, &[0x10, 0x05]))).await.unwrap();
+        read_pkt(&mut r.qemu).await;
+        send(&r.tx, keys(&[0x20])).await.unwrap();
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x10, 0x05, 0x20]));
+        send(&r.tx, keys(&[0x20, 0x08])).await.unwrap();
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x10, 0x05, 0x20, 0x08]));
+        send(&r.tx, keys(&[0x08])).await.unwrap();
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x10, 0x05, 0x08]));
+    }
+
+    /// A relay plus Claude's driver on top, wired with the cancel epoch.
+    fn driver(r: &IRig) -> crate::inject::Driver {
+        crate::inject::Driver::new(r.tx.clone(), crate::inject::Rng::new(3)).cancel_on(r.cancel.subscribe())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_report_mid_text_cancels_the_rest() {
+        let mut r = irig(&[(0x81, boot())], &[], &[0x81]).await;
+        let mut d = driver(&r);
+        let run = tokio::spawn(async move { d.run(crate::inject::Req::Text("abcdefgh".into())).await });
+        // Claude's 'a' goes down; the human touches a key while it is held.
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x04]));
+        r.dev.write_all(&pkt(1, 0x81, &rep(0, &[0x2C]))).await.unwrap();
+        assert_eq!(run.await.unwrap().unwrap_err(), "cancelled: human input");
+        // Nothing of Claude's after the human's report (no 'b'..'h', no stray key).
+        let got = drain(r).await;
+        assert_eq!(got, vec![(0x81, rep(0, &[0x2C]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_chord_cancels_and_releases() {
+        let mut r = irig(&[(0x81, boot())], &[], &[0x81]).await;
+        let mut d = driver(&r);
+        let run = tokio::spawn(async move { d.run(crate::inject::Req::Text("abcdefgh".into())).await });
+        assert_eq!(read_pkt(&mut r.qemu).await.2, rep(0, &[0x04]));
+        r.dev.write_all(&pkt(1, 0x81, &rep(LG, &[0x29]))).await.unwrap();
+        assert_eq!(run.await.unwrap().unwrap_err(), "cancelled: human input");
+        let got = drain(r).await;
+        // The chord report became an all-released report; nothing of Claude's follows.
+        assert_eq!(got, vec![(0x81, rep(0, &[]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn human_mouse_report_drops_pending_moves_and_releases_buttons() {
+        let mut r = irig(&[], &[(0x82, xm2())], &[0x82]).await;
+        let l = xm2();
+        let e = *r.cancel.borrow();
+        send_at(&r.tx, Cmd::Mouse { buttons: 0b01, dx: 0, dy: 0, wheel: 0 }, Some(e)).await.unwrap();
+        assert_eq!(read_pkt(&mut r.qemu).await.2, encode_mouse(&l, 0b01, 0, 0, 0));
+        // A big move is queued as 3 paced steps; the human moves after the first.
+        let tx = r.tx.clone();
+        let mv = tokio::spawn(async move { send_at(&tx, Cmd::Mouse { buttons: 0b01, dx: 70_000, dy: 0, wheel: 0 }, Some(e)).await });
+        read_pkt(&mut r.qemu).await;
+        r.dev.write_all(&pkt(1, 0x82, &encode_mouse(&l, 0, 3, 0, 0))).await.unwrap();
+        assert_eq!(mv.await.unwrap().unwrap_err(), "cancelled: human input");
+        let got = drain(r).await;
+        // Only the human's report (no Claude button in it), no more queued steps.
+        assert_eq!(got, vec![(0x82, encode_mouse(&l, 0, 3, 0, 0))]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -928,11 +1105,9 @@ mod tests {
         read_pkt(&mut r.qemu).await;
         send(&r.tx, Cmd::Mouse { buttons: 0b010, dx: 0, dy: 0, wheel: 0 }).await.unwrap();
         assert_eq!(read_pkt(&mut r.qemu).await.2, encode_mouse(&l, 0b011, 0, 0, 0));
-        // a human move while Claude holds the button keeps it
+        // a human move while Claude holds the button takes over: Claude's button is released
         r.dev.write_all(&pkt(2, 0x82, &encode_mouse(&l, 0b001, 4, 0, 0))).await.unwrap();
-        assert_eq!(read_pkt(&mut r.qemu).await.2, encode_mouse(&l, 0b011, 4, 0, 0));
-        send(&r.tx, Cmd::Mouse { buttons: 0, dx: 0, dy: 0, wheel: 0 }).await.unwrap();
-        assert_eq!(read_pkt(&mut r.qemu).await.2, encode_mouse(&l, 0b001, 0, 0, 0));
+        assert_eq!(read_pkt(&mut r.qemu).await.2, encode_mouse(&l, 0b001, 4, 0, 0));
     }
 
     #[tokio::test(start_paused = true)]
@@ -976,7 +1151,7 @@ mod tests {
         let (mut qemu, qa) = duplex(1 << 20);
         let (mut dev, db) = duplex(1 << 20);
         let rec = Rec::default();
-        let extra = Extra { mouse: HashMap::from([(0x81, vec![xm2()])]), pace: HashMap::new(), inject: None };
+        let extra = Extra { mouse: HashMap::from([(0x81, vec![xm2()])]), pace: HashMap::new(), inject: None, cancel: None };
         let h = tokio::spawn(relay_inject(qa, db, HashMap::from([(0x81, vec![kb])]), extra, rec.clone()));
         let l = xm2();
         let m1 = pkt(1, 0x81, &encode_mouse(&l, 1, 3, 4, 0));
