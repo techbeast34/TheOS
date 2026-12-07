@@ -86,6 +86,9 @@ pub fn is_activity(batch: &[u8]) -> bool {
 /// remember when, and announce it on the bus after a quiet spell.
 pub fn note_human(hub: &Hub, source: &str) {
     let now = now_ms();
+    if source.starts_with("usbrelay:") {
+        hub.last_relay_human_ms.store(now, Ordering::Relaxed);
+    }
     let before = hub.last_human_ms.swap(now, Ordering::Relaxed);
     if now.saturating_sub(before) >= ANNOUNCE_AFTER_IDLE_MS {
         hub.emit(Event::new("human.input").title("Human input")

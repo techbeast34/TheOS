@@ -18,7 +18,17 @@ use std::sync::Arc;
 
 static COCKPIT: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../cockpit");
 
+/// Whether this copy of the cockpit is the Bridge's (inputs need a human's hands on the real devices).
+#[derive(Clone, Copy)]
+pub struct Gated(pub bool);
+
 pub fn router(hub: Arc<Hub>) -> Router {
+    routes().layer(axum::middleware::from_fn(host_guard)).layer(axum::Extension(Gated(false))).with_state(hub)
+}
+
+/// The cockpit's routes, without the loopback Host check or a `Gated` setting:
+/// the Bridge serves the same table under its own key check.
+pub fn routes() -> Router<Arc<Hub>> {
     Router::new()
         .route("/", get(|| async { asset("index.html") }))
         .route("/ws", get(ws))
@@ -30,8 +40,6 @@ pub fn router(hub: Arc<Hub>) -> Router {
             Json(tokio::task::spawn_blocking(super::memmap::cached).await.unwrap_or_else(|e| json!({"error": e.to_string()})))
         }))
         .route("/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
-        .layer(axum::middleware::from_fn(host_guard))
-        .with_state(hub)
 }
 
 async fn host_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -56,7 +64,7 @@ pub async fn serve(hub: Arc<Hub>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn asset(path: &str) -> Response {
+pub(super) fn asset(path: &str) -> Response {
     let path = path.trim_start_matches('/');
     // Dev: serve from disk so the cockpit can be edited without rebuilding.
     let body: Option<Vec<u8>> = match std::env::var("THEOS_COCKPIT_DIR") {
@@ -76,7 +84,16 @@ fn asset(path: &str) -> Response {
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-fn same_origin(headers: &HeaderMap) -> bool {
+/// An Origin, when present, must be this server. On the Bridge that is the Host
+/// the request was addressed to, over https; locally it is the loopback cockpit.
+fn same_origin(headers: &HeaderMap, bridge: bool) -> bool {
+    if bridge {
+        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+        return match headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
+            None => true,
+            Some(o) => host.is_some_and(|h| o.eq_ignore_ascii_case(&format!("https://{h}"))),
+        };
+    }
     match headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
         None => true,
         Some(o) => {
@@ -87,9 +104,12 @@ fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
-async fn answer(State(hub): State<Arc<Hub>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    if !same_origin(&headers) {
+async fn answer(State(hub): State<Arc<Hub>>, axum::Extension(Gated(gated)): axum::Extension<Gated>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !same_origin(&headers, gated) {
         return (StatusCode::FORBIDDEN, "cross-origin").into_response();
+    }
+    if gated && !super::bridge::gate(&hub) {
+        return (StatusCode::FORBIDDEN, "Bridge input without human hands").into_response();
     }
     let id = body.get("ask_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let a = body.get("answer").and_then(|v| v.as_str()).unwrap_or("");
@@ -99,14 +119,14 @@ async fn answer(State(hub): State<Arc<Hub>>, headers: HeaderMap, Json(body): Jso
     }
 }
 
-async fn ws(State(hub): State<Arc<Hub>>, headers: HeaderMap, up: WebSocketUpgrade) -> Response {
-    if !same_origin(&headers) {
+async fn ws(State(hub): State<Arc<Hub>>, axum::Extension(Gated(gated)): axum::Extension<Gated>, headers: HeaderMap, up: WebSocketUpgrade) -> Response {
+    if !same_origin(&headers, gated) {
         return (StatusCode::FORBIDDEN, "cross-origin").into_response();
     }
-    up.on_upgrade(move |sock| session(hub, sock))
+    up.on_upgrade(move |sock| session(hub, sock, gated))
 }
 
-async fn session(hub: Arc<Hub>, mut sock: WebSocket) {
+async fn session(hub: Arc<Hub>, mut sock: WebSocket, gated: bool) {
     let mut rx = hub.events.subscribe();
     let mut trx = hub.telemetry.subscribe();
     let hello = json!({
@@ -131,7 +151,7 @@ async fn session(hub: Arc<Hub>, mut sock: WebSocket) {
                 json!({"type": "telemetry", "data": *t})
             }
             msg = sock.recv() => match msg {
-                Some(Ok(Message::Text(t))) => { handle_client(&hub, &t); continue; }
+                Some(Ok(Message::Text(t))) => { handle_client(&hub, &t, gated); continue; }
                 Some(Ok(_)) => continue,
                 _ => return,
             },
@@ -142,8 +162,13 @@ async fn session(hub: Arc<Hub>, mut sock: WebSocket) {
     }
 }
 
-fn handle_client(hub: &Hub, text: &str) {
+/// One message from a cockpit page. `gated` is true on the Bridge: the actions in
+/// `bridge::needs_hands` are then dropped unless a human is on the real devices.
+pub(super) fn handle_client(hub: &Hub, text: &str, gated: bool) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+    if gated && super::bridge::needs_hands(&v, hub.paused.load(std::sync::atomic::Ordering::Relaxed)) && !super::bridge::gate(hub) {
+        return;
+    }
     match v.get("type").and_then(|t| t.as_str()) {
         Some("answer") => {
             let id = v.get("ask_id").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -152,7 +177,7 @@ fn handle_client(hub: &Hub, text: &str) {
         }
         Some("pause") => {
             let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("toggle");
-            if let Err(e) = super::brain::set_paused(hub, op, None) {
+            if let Err(e) = hub.pause(op, None) {
                 hub.emit(crate::Event::new("sys.warn").title("pause failed").text(format!("{e:#}")));
             }
         }
@@ -191,13 +216,13 @@ mod tests {
     #[test]
     fn origin_check() {
         let mut h = HeaderMap::new();
-        assert!(same_origin(&h));
+        assert!(same_origin(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:7700"));
-        assert!(same_origin(&h));
+        assert!(same_origin(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
-        assert!(!same_origin(&h));
+        assert!(!same_origin(&h, false));
         h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:7700.evil.example"));
-        assert!(!same_origin(&h));
+        assert!(!same_origin(&h, false));
     }
 
     #[test]

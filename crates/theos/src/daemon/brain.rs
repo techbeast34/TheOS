@@ -3,10 +3,13 @@
 //! every command it started, instantly, without killing anything.
 
 use super::Hub;
+#[cfg_attr(test, allow(unused_imports))]
 use crate::event::Event;
 use anyhow::{bail, Context, Result};
+#[cfg_attr(test, allow(unused_imports))]
 use serde_json::json;
 use std::path::{Path, PathBuf};
+#[cfg_attr(test, allow(unused_imports))]
 use std::sync::atomic::Ordering;
 
 /// Find the cgroup directory of the brain unit.
@@ -64,6 +67,18 @@ fn find(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
 
 /// op: "pause" | "resume" | "toggle". Returns the new paused state.
 pub fn set_paused(hub: &Hub, op: &str, uid: Option<u32>) -> Result<bool> {
+    // A test that reached this would freeze the live brain's cgroup, and itself with it.
+    #[cfg(test)]
+    {
+        let _ = (hub, op, uid);
+        bail!("set_paused is disabled in tests (use Hub::set_pause_backend)");
+    }
+    #[cfg(not(test))]
+    set_paused_real(hub, op, uid)
+}
+
+#[cfg(not(test))]
+fn set_paused_real(hub: &Hub, op: &str, uid: Option<u32>) -> Result<bool> {
     let want = match op {
         "pause" => true,
         "resume" => false,

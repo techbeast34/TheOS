@@ -200,7 +200,7 @@ fn attach_terminal(app_id: &str, sock: &str, sess: &str, waiting_message: &str) 
 /// with the shell's builtin `[ -S ]` so that waiting doesn't exec a failing
 /// `tmux has-session` every second (each showed up on HANDS as a failed
 /// tmux, which looked like something killing tmux).
-fn attach_script(sock: &str, sess: &str, waiting_message: &str) -> String {
+pub fn attach_script(sock: &str, sess: &str, waiting_message: &str) -> String {
     let other = if sock == "brain" { "resume" } else { "brain" };
     format!(
         "printf '\\033]2;TheOS\\007'; echo {waiting_message:?}; d=\"${{TMUX_TMPDIR:-/tmp}}/tmux-$(id -u)\"; \

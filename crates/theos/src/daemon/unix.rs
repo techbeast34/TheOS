@@ -129,7 +129,7 @@ async fn handle(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 s["ok"] = json!(true);
                 s
             }
-            "pause" | "resume" | "toggle" => match super::brain::set_paused(&hub, op, uid) {
+            "pause" | "resume" | "toggle" => match hub.pause(op, uid) {
                 Ok(p) => json!({"ok": true, "paused": p}),
                 Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
             },

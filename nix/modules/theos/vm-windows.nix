@@ -323,6 +323,10 @@ in
         };
       };
 
+      # ── The Bridge port (theosd, Task 10): open on the bridge only; the nftables table below
+      # further limits it to the VM's tap.
+      networking.firewall.interfaces.${bridge}.allowedTCPPorts = [ bridgePort ];
+
       # ── Hugepages the guest's RAM comes from.
       systemd.mounts = [{
         what = "hugetlbfs";
