@@ -319,9 +319,9 @@ Behaviour:
   - `memory_is_24g_hugepages`: contains `memory-backend-file,id=mem,size=24G,mem-path=/dev/hugepages1G,share=off,prealloc=on`.
   - `gpu_subids_passed`: `vfio-pci,host=<gpu-pci>,…,x-pci-sub-vendor-id=…`.
   - `wifi_passthrough`: `vfio-pci,host=<wifi-pci>` when `wifi` is set.
-  - `bt_usb_host_by_port`: `usb-host,bus=xhci.0,hostbus=1,hostport=8` when `bt_port` is set,
+  - `bt_usb_host_by_port`: `usb-host,bus=xhci.0,hostbus=<bt-bus>,hostport=<bt-port>` when `bt_port` is set,
     and no usbredir chardev for it.
-  - `tpm_passthrough`: `tpm-passthrough,id=tpm0,path=/dev/tpm0` and `tpm-tis,tpmdev=tpm0`.
+  - `tpm_passthrough`: `-tpmdev passthrough,id=tpm0,path=/dev/tpm0,cancel-path=/dev/null` and `tpm-tis,tpmdev=tpm0`.
   - `smbios_file`: `-smbios file=<path>`.
   - `stealth_cpu`: with stealth, `-cpu host,-hypervisor,kvm=off,topoext=on` and no `hv_`
     substring anywhere; without stealth, it has `hv_time`, `hv_stimer` and `hv_relaxed`.

@@ -210,7 +210,7 @@ mod tests {
                 RelayDev { name: "mouse".into(), sock: "/run/theos/vm/mouse.sock".into() },
             ],
             wifi: Some("0c:00.0".into()),
-            bt_port: Some((1, "8".into())),
+            bt_port: Some((3, "2".into())),
             nic_mac: "00:11:22:33:44:55".into(),
             tap: "tap-win".into(),
             ovmf_code: "/var/lib/theos/vm/OVMF_CODE.fd".into(),
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn bt_usb_host_by_port() {
         let s = argv(&cfg(true), None);
-        assert!(s.contains("usb-host,bus=xhci.0,hostbus=1,hostport=8"));
+        assert!(s.contains("usb-host,bus=xhci.0,hostbus=3,hostport=2"));
         assert!(!s.contains("chardev socket,id=bt"));
         assert_eq!(s.matches("-chardev").count(), 2);
     }

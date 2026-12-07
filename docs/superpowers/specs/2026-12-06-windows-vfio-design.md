@@ -142,7 +142,7 @@ Bluetooth controllers and headsets work as on bare metal.
 - **Bluetooth:** not part of the Wi-Fi PCI device. It is the combo card's USB half,
   `<bt-vid:pid>`, on chipset USB port `<bt-port>` (controller <usb-ctrl-pci>). That controller also carries the
   keyboard, so the controller can't be passed whole.
-  - The device is passed whole with QEMU `usb-host,hostbus=1,hostport=8` on the VM's xHCI. It
+  - The device is passed whole with QEMU `usb-host,hostbus=<bt-bus>,hostport=<bt-port>` on the VM's xHCI. It
     doesn't go through the relay: interface 1 has isochronous (SCO voice) endpoints, and the
     device carries no host-keyboard traffic.
   - Windows sees the same adapter (same BD_ADDR), so its stored link keys keep paired
