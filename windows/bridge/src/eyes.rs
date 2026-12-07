@@ -9,9 +9,11 @@
 //!   stall the walk.
 //! * `Invoke`: a UIA pattern on the element at an index path.
 //! * `Cursor`: `GetCursorPos` (virtual-screen pixels; the process is per-monitor DPI aware).
+//! * `Foreground`: the image name of the process owning `GetForegroundWindow` (an error when
+//!   there is none, e.g. on the secure desktop: the host then refuses input, fail closed).
 
 use anyhow::{anyhow, bail, Context, Result};
-use deskcompanion::{clamp_depth, downscale, parse_path, role_name, walk, WALK_DEADLINE};
+use deskcompanion::{clamp_depth, downscale, exe_name, parse_path, png_fits, role_name, smaller_scale, walk, MIN_SCALE, WALK_DEADLINE};
 use proto::{EyesReq, EyesResp};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -23,7 +25,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 
 /// A tree larger than this is cut off (`"truncated": true` on the root).
 const MAX_NODES: usize = 5000;
@@ -32,10 +36,11 @@ const UIA_TIMEOUT_MS: u32 = 2000;
 
 pub fn answer(req: EyesReq) -> EyesResp {
     let r = match req {
-        EyesReq::Shot { scale } => shot(scale).map(EyesResp::Png),
+        EyesReq::Shot { scale } => shot(scale),
         EyesReq::UiTree { max_depth } => ui_tree(max_depth).map(EyesResp::Tree),
         EyesReq::Invoke { path, action } => invoke(&path, &action).map(|()| EyesResp::Ok),
         EyesReq::Cursor => cursor(),
+        EyesReq::Foreground => foreground(),
     };
     r.unwrap_or_else(|e| EyesResp::Err(format!("{e:#}")))
 }
@@ -44,6 +49,28 @@ fn cursor() -> Result<EyesResp> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p)? };
     Ok(EyesResp::Cursor { x: p.x, y: p.y })
+}
+
+fn foreground() -> Result<EyesResp> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        bail!("no foreground window");
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        bail!("the foreground window has no process");
+    }
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let r = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) };
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    r?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    Ok(EyesResp::Foreground { exe: exe_name(&path).context("empty image name")? })
 }
 
 // ── Screenshots ─────────────────────────────────────────────────────────────
@@ -56,7 +83,9 @@ struct Frame {
     bgra: Vec<u8>,
 }
 
-fn shot(scale: f32) -> Result<Vec<u8>> {
+/// The PNG plus where it sits on the virtual screen. A PNG too big for the
+/// host's websocket frame is re-encoded smaller; the reply's `scale` is the one used.
+fn shot(scale: f32) -> Result<EyesResp> {
     if !(scale > 0.0 && scale <= 1.0) {
         bail!("scale must be in (0, 1], got {scale}");
     }
@@ -77,13 +106,22 @@ fn shot(scale: f32) -> Result<Vec<u8>> {
             }
         }
     }
-    let (w, h, rgb) = downscale(cw, ch, rgb, scale);
-    let mut png_bytes = Vec::new();
-    let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(&rgb)?;
-    Ok(png_bytes)
+    let mut scale = scale;
+    loop {
+        let (w, h, small) = downscale(cw, ch, rgb.clone(), scale);
+        let mut png_bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&small)?;
+        if png_fits(png_bytes.len()) {
+            return Ok(EyesResp::Png { png: png_bytes, origin: [left, top], size: [cw as u32, ch as u32], scale });
+        }
+        if scale <= MIN_SCALE {
+            bail!("screenshot too large ({} bytes even at scale {scale})", png_bytes.len());
+        }
+        scale = smaller_scale(scale, png_bytes.len());
+    }
 }
 
 fn capture_all() -> Result<Vec<Frame>> {

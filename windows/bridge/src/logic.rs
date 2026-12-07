@@ -62,6 +62,37 @@ pub fn downscale(w: usize, h: usize, rgb: Vec<u8>, scale: f32) -> (usize, usize,
     (nw, nh, out)
 }
 
+/// The host (axum) refuses websocket frames over 16 MiB, and a PNG travels
+/// as base64 inside one JSON frame.
+pub const MAX_FRAME: usize = 16 << 20;
+/// Largest PNG sent: its base64 plus the envelope stays well under `MAX_FRAME`.
+pub const MAX_PNG_BYTES: usize = (MAX_FRAME - (64 << 10)) / 4 * 3;
+/// The smallest scale a shot is shrunk to before giving up.
+pub const MIN_SCALE: f32 = 0.05;
+
+pub fn b64_len(n: usize) -> usize {
+    n.div_ceil(3).saturating_mul(4)
+}
+
+pub fn png_fits(png_len: usize) -> bool {
+    png_len <= MAX_PNG_BYTES
+}
+
+/// The next scale to try when a PNG of `png_len` bytes at `scale` is too
+/// big: PNG size goes roughly with the pixel count, so shrink each side by
+/// the square root of the excess, with 10% margin.
+pub fn smaller_scale(scale: f32, png_len: usize) -> f32 {
+    let ratio = (MAX_PNG_BYTES as f64 / png_len.max(1) as f64).sqrt() * 0.9;
+    ((scale as f64 * ratio.min(0.9)) as f32).max(MIN_SCALE)
+}
+
+// ── Foreground app ──────────────────────────────────────────────────────────
+
+/// `C:\…\Game.exe` -> `Game.exe` (what the host's online-games list holds).
+pub fn exe_name(path: &str) -> Option<String> {
+    path.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()).map(String::from)
+}
+
 // ── UI Automation tree ──────────────────────────────────────────────────────
 
 /// `UiTree` never walks deeper than this, whatever the host asks.
@@ -262,6 +293,28 @@ mod tests {
         assert_eq!(downscale(2, 2, rgb, 0.01).0, 1);
         // 3x1 -> 2x1 covers every source column.
         assert_eq!(downscale(3, 1, vec![0, 0, 0, 30, 30, 30, 90, 90, 90], 0.67), (2, 1, vec![0, 0, 0, 60, 60, 60]));
+    }
+
+    #[test]
+    fn shots_fit_the_host_websocket_frame() {
+        // base64 of the PNG plus the JSON envelope must stay under 16 MiB.
+        assert!(png_fits(1 << 20));
+        assert!(png_fits(MAX_PNG_BYTES));
+        assert!(!png_fits(MAX_PNG_BYTES + 1));
+        assert!(b64_len(MAX_PNG_BYTES) + 4096 <= MAX_FRAME);
+        // Too big: a smaller scale, roughly by the pixel ratio, with margin.
+        let s = smaller_scale(1.0, 4 * MAX_PNG_BYTES);
+        assert!(s < 0.5 && s > 0.3, "{s}");
+        assert!(smaller_scale(0.01, usize::MAX) >= MIN_SCALE);
+        assert!(smaller_scale(0.5, 2 * MAX_PNG_BYTES) < 0.5);
+    }
+
+    #[test]
+    fn exe_name_is_the_last_path_component() {
+        assert_eq!(exe_name(r"C:\Program Files\Epic Games\Fortnite\FortniteClient-Win64-Shipping.exe"), Some("FortniteClient-Win64-Shipping.exe".into()));
+        assert_eq!(exe_name("notepad.exe"), Some("notepad.exe".into()));
+        assert_eq!(exe_name(r"C:\dir\"), None);
+        assert_eq!(exe_name(""), None);
     }
 
     #[test]

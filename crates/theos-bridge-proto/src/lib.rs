@@ -12,9 +12,11 @@
 //!           {"id":2,"req":{"type":"ui_tree","max_depth":8}}         // depth clamped to 64
 //!           {"id":3,"req":{"type":"invoke","path":"0/3/1","action":"invoke"}}   // invoke | toggle | select | focus
 //!           {"id":4,"req":{"type":"cursor"}}
-//! replies   {"id":1,"resp":{"type":"png","data":"<base64 PNG>"}}
+//!           {"id":5,"req":{"type":"foreground"}}
+//! replies   {"id":1,"resp":{"type":"png","data":{"png":"<base64 PNG>","origin":[-1920,0],"size":[4480,1440],"scale":0.5}}}
 //!           {"id":2,"resp":{"type":"tree","data":{"name":…,"role":…,"rect":[x,y,w,h],"path":"0/3","children":[…]}}}
 //!           {"id":4,"resp":{"type":"cursor","data":{"x":-1920,"y":40}}}          // virtual-screen pixels
+//!           {"id":5,"resp":{"type":"foreground","data":{"exe":"notepad.exe"}}}
 //!           {"id":3,"resp":{"type":"ok"}}
 //!           {"id":3,"resp":{"type":"err","data":"no element at 0/9"}}
 //! ```
@@ -23,6 +25,12 @@
 //! on its root. `path` is a UI Automation element's index path from the desktop
 //! root (child indices in the control view, joined with `/`; `""` is the root).
 //! A request that doesn't parse is answered with the `id` it carried, or 0.
+//!
+//! A PNG pixel (ix, iy) is the virtual-screen point
+//! `(origin[0] + ix / scale, origin[1] + iy / scale)`: the virtual screen's
+//! top-left can be negative (a monitor left of or above the primary), and
+//! `scale` is the effective one (the app may lower the requested scale so the
+//! frame stays under the websocket limit).
 
 use serde::{Deserialize, Serialize};
 
@@ -57,15 +65,27 @@ pub enum EyesReq {
     Invoke { path: String, action: String },
     /// The mouse cursor, in virtual-screen coordinates.
     Cursor,
+    /// The image name (e.g. `notepad.exe`) of the process owning the foreground window.
+    Foreground,
 }
 
 /// The Windows app's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EyesResp {
-    Png(#[serde(with = "b64")] Vec<u8>),
+    Png {
+        #[serde(with = "b64")]
+        png: Vec<u8>,
+        /// Virtual-screen position of the image's top-left pixel (may be negative).
+        origin: [i32; 2],
+        /// Virtual-screen size the image covers, in unscaled pixels.
+        size: [u32; 2],
+        /// Image pixels per virtual-screen pixel (the effective scale).
+        scale: f32,
+    },
     Tree(serde_json::Value),
     Cursor { x: i32, y: i32 },
+    Foreground { exe: String },
     Ok,
     Err(String),
 }
@@ -97,6 +117,7 @@ mod tests {
             (EyesReq::UiTree { max_depth: 8 }, json!({"type": "ui_tree", "max_depth": 8})),
             (EyesReq::Invoke { path: "0/3/1".into(), action: "invoke".into() }, json!({"type": "invoke", "path": "0/3/1", "action": "invoke"})),
             (EyesReq::Cursor, json!({"type": "cursor"})),
+            (EyesReq::Foreground, json!({"type": "foreground"})),
         ];
         for (req, wire) in cases {
             assert_eq!(serde_json::to_value(&req).unwrap(), wire);
@@ -105,13 +126,20 @@ mod tests {
     }
 
     #[test]
-    fn png_base64_roundtrip() {
+    fn png_base64_roundtrip_with_geometry() {
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255, 10];
-        let reply = EyesReply { id: 3, resp: EyesResp::Png(bytes.clone()) };
+        let reply = EyesReply { id: 3, resp: EyesResp::Png { png: bytes.clone(), origin: [-1920, -40], size: [4480, 1480], scale: 0.5 } };
         let v = serde_json::to_value(&reply).unwrap();
-        assert_eq!(v, json!({"id": 3, "resp": {"type": "png", "data": "iVBORwD/Cg=="}}));
+        assert_eq!(v, json!({"id": 3, "resp": {"type": "png", "data": {"png": "iVBORwD/Cg==", "origin": [-1920, -40], "size": [4480, 1480], "scale": 0.5}}}));
         assert_eq!(serde_json::from_value::<EyesReply>(v).unwrap(), reply);
-        assert!(serde_json::from_value::<EyesResp>(json!({"type": "png", "data": "not base64!"})).is_err());
+        assert!(serde_json::from_value::<EyesResp>(json!({"type": "png", "data": {"png": "not base64!", "origin": [0, 0], "size": [1, 1], "scale": 1.0}})).is_err());
+    }
+
+    #[test]
+    fn foreground_roundtrip() {
+        let v = serde_json::to_value(EyesResp::Foreground { exe: "notepad.exe".into() }).unwrap();
+        assert_eq!(v, json!({"type": "foreground", "data": {"exe": "notepad.exe"}}));
+        assert_eq!(serde_json::from_value::<EyesResp>(v).unwrap(), EyesResp::Foreground { exe: "notepad.exe".into() });
     }
 
     #[test]
