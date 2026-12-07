@@ -94,6 +94,11 @@ pub enum Cmd {
     Answer { ask_id: u64, answer: Vec<String> },
     /// Type a message into Claude's session (for humans; bound to Super+M).
     Tell { text: Vec<String> },
+    /// Put an event on the bus (for scripts and units, e.g. a failed VM start).
+    Event {
+        #[command(subcommand)]
+        cmd: EventCmd,
+    },
     /// Arm a dialog ("resume this session, or start fresh?") for the next
     /// boot only — for reboots this exact Claude instance triggers itself.
     /// Replaces the resident brain for that one boot; never both at once.
@@ -238,6 +243,7 @@ pub fn main() {
         Cmd::Handoff { task, why, timeout, done_timeout } => bus::handoff(&task.join(" "), why.as_deref(), timeout, done_timeout),
         Cmd::Answer { ask_id, answer } => bus::answer(ask_id, &answer.join(" ")),
         Cmd::Tell { text } => bus::tell(&text.join(" ")),
+        Cmd::Event { cmd: EventCmd::Warn { title, text } } => bus::warn(&title, &text.join(" ")),
         Cmd::ResumeArm { session_id, auto, after_pid } => bus::resume_arm_with(&session_id, auto || after_pid.is_some(), after_pid),
         Cmd::Watch { kinds, telemetry } => bus::watch(kinds, telemetry),
         Cmd::Log { n, kinds, grep } => bus::log(n, kinds, grep),
@@ -282,6 +288,16 @@ pub fn print(v: &Value, pretty: bool) {
 }
 
 /// Run a command, capture stdout; error includes stderr.
+#[derive(Subcommand)]
+pub enum EventCmd {
+    /// A `sys.warn`: shown as an alarm on the cockpit.
+    Warn {
+        #[arg(short, long, default_value = "TheOS")]
+        title: String,
+        text: Vec<String>,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum DisplaysCmd {
     /// Monitors, positions, roles and the saved layout.

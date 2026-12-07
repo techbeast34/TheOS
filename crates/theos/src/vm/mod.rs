@@ -84,6 +84,16 @@ pub enum VmCmd {
     },
 }
 
+/// The `sys.warn` for a refused start: the host is headless in the `windows-vm` boot, so a refusal
+/// must reach the cockpit (and HANDS), not just the journal.
+pub fn refusal_event(step: &str, checks: &[preflight::Check]) -> crate::event::Event {
+    let bad: Vec<String> = checks.iter().filter(|c| !c.ok).map(|c| format!("{}: {}", c.name, c.detail)).collect();
+    crate::event::Event::new("sys.warn")
+        .title("Windows VM refused to start")
+        .text(format!("{step} refused: {}", bad.join("; ")))
+        .data(json!({"step": step, "checks": checks}))
+}
+
 /// Devices handed to the VM at start: the NVMe, plus the Wi-Fi card when set.
 fn start_bound(c: &args::VmConfig) -> Vec<String> {
     std::iter::once(c.nvme.clone()).chain(c.wifi.clone()).collect()
@@ -101,6 +111,7 @@ pub fn run(cmd: VmCmd) -> crate::cli::Out {
             match checks.iter().find(|x| !x.ok) {
                 None => Ok(json!({"ok": true, "checks": checks})),
                 Some(bad) => {
+                    crate::client::emit(refusal_event("theos vm preflight", &checks));
                     let v = json!({"ok": false, "error": format!("{}: {}", bad.name, bad.detail), "checks": checks});
                     println!("{}", serde_json::to_string_pretty(&v)?);
                     std::process::exit(1);
@@ -111,6 +122,7 @@ pub fn run(cmd: VmCmd) -> crate::cli::Out {
             let c = args::VmConfig::load(&config)?;
             let checks = preflight::preflight_checks(&preflight::Paths::default(), &c.nvme);
             if let Some(bad) = checks.iter().find(|x| !x.ok) {
+                crate::client::emit(refusal_event("theos vm bind", &checks));
                 anyhow::bail!("refusing to bind: preflight {}: {}", bad.name, bad.detail);
             }
             Ok(json!({"ok": true, "bound": preflight::bind_all(&preflight::SysfsPci::real(), &start_bound(&c))?}))
@@ -148,5 +160,24 @@ pub fn run(cmd: VmCmd) -> crate::cli::Out {
             let argv = args::qemu_args(&c, &files, ids);
             Ok(json!({"argv": argv}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_a_warning_naming_the_step_and_every_failed_check() {
+        let checks = vec![
+            preflight::Check { name: "partitions".into(), ok: true, detail: "NTFS: p3".into() },
+            preflight::Check { name: "ntfs".into(), ok: false, detail: "p3 is hibernated".into() },
+            preflight::Check { name: "tpm".into(), ok: false, detail: "/dev/tpm0 is open by pid 9".into() },
+        ];
+        let e = refusal_event("preflight", &checks);
+        assert_eq!(e.kind, "sys.warn");
+        assert!(e.title.contains("Windows VM"), "{}", e.title);
+        assert!(e.text.contains("preflight") && e.text.contains("ntfs: p3 is hibernated") && e.text.contains("tpm: /dev/tpm0"), "{}", e.text);
+        assert!(!e.text.contains("partitions"), "{}", e.text);
     }
 }
