@@ -1,4 +1,4 @@
-{ lib, rustPlatform, python3, makeWrapper }:
+{ lib, rustPlatform, python3, makeWrapper, ntfs3g, tcpdump }:
 
 rustPlatform.buildRustPackage {
   pname = "theos";
@@ -18,6 +18,13 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../../Cargo.lock;
   nativeBuildInputs = [ makeWrapper ];
   buildInputs = [ python3 ];
+  # `theos vm preflight` runs these as root, so their location is fixed at build
+  # time (option_env! in crates/theos/src/vm/preflight.rs). The check phase gets
+  # them on PATH too, so the real-tools test runs instead of skipping.
+  nativeCheckInputs = [ ntfs3g ];
+  THEOS_NTFSPROGS_BIN = "${ntfs3g}/bin";
+  # `theos vm pcap` runs this as root (option_env! in crates/theos/src/vm/hands.rs).
+  THEOS_TCPDUMP_BIN = "${tcpdump}/bin";
 
   postInstall = ''
     install -Dm755 scripts/theos-demo $out/bin/theos-demo
@@ -25,7 +32,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = {
-    description = "TheOS daemon (theosd) and CLI (theos)";
+    description = "TheOS daemon (theosd), CLI (theos) and USB relay (theos-usbrelay)";
     mainProgram = "theos";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

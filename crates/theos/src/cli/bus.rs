@@ -78,6 +78,22 @@ pub fn tell(text: &str) -> Out {
     Ok(json!({"ok": true}))
 }
 
+pub fn warn_event(title: &str, text: &str) -> Event {
+    Event::new("sys.warn").title(title).text(text)
+}
+
+/// `theos event warn`: fails (non-zero exit) when theosd did not take it.
+pub fn warn(title: &str, text: &str) -> Out {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("empty warning");
+    }
+    match emit(warn_event(title, text)) {
+        Some(id) => Ok(json!({"ok": true, "id": id})),
+        None => bail!("theosd did not take the warning (is it running?)"),
+    }
+}
+
 /// Arm the resume/start-fresh dialog for the next boot only. See
 /// `brain/resume-prompt.sh`: it consumes (deletes) this file the moment it
 /// runs, so it never fires on a later, unrelated boot.
@@ -181,6 +197,22 @@ pub fn pause(op: &str) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warn_event_is_a_sys_warn() {
+        let e = warn_event("Windows VM failed", "step: theos vm preflight");
+        assert_eq!((e.kind.as_str(), e.title.as_str(), e.text.as_str()), ("sys.warn", "Windows VM failed", "step: theos vm preflight"));
+    }
+
+    #[test]
+    fn event_warn_parses() {
+        use clap::Parser;
+        let c = crate::cli::Cli::try_parse_from(["theos", "event", "warn", "-t", "VM", "it", "broke"]).unwrap();
+        match c.cmd {
+            crate::cli::Cmd::Event { cmd: crate::cli::EventCmd::Warn { title, text } } => assert_eq!((title.as_str(), text.join(" ").as_str()), ("VM", "it broke")),
+            _ => panic!("wrong command"),
+        }
+    }
 
     #[test]
     fn resume_arm_rejects_implausible_ids() {

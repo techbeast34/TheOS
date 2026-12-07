@@ -1,6 +1,7 @@
 //! theosd: the event hub. Owns the journal, the sensors and the cockpit.
 
 pub mod brain;
+pub mod bridge;
 pub mod desktop;
 pub mod http;
 pub mod humaninput;
@@ -26,6 +27,8 @@ use tokio::sync::{broadcast, oneshot, watch};
 const HISTORY: usize = 5000;
 pub const TELEMETRY_HISTORY: usize = 120;
 
+pub type PauseBackend = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+
 pub struct Hub {
     next_id: AtomicU64,
     history: Mutex<VecDeque<Arc<Event>>>,
@@ -36,6 +39,15 @@ pub struct Hub {
     pub paused: AtomicBool,
     /// When a human last touched a physical mouse or keyboard (unix ms; 0 = never seen).
     pub last_human_ms: AtomicU64,
+    /// Like `last_human_ms`, but only for input the USB relay saw on the real devices
+    /// (`usbrelay:*` sources). Guest software can't fake it; the Bridge's gate reads it.
+    pub last_relay_human_ms: AtomicU64,
+    /// When the Bridge gate last warned (unix ms), to debounce.
+    pub bridge_warn_ms: AtomicU64,
+    /// Replaces `brain::set_paused` (tests: a fake that records calls, never touching a cgroup).
+    pause_backend: Mutex<Option<PauseBackend>>,
+    /// The Windows app's `/eyes` websocket, when connected (a request/response channel: see `Hub::eyes_request`).
+    pub eyes: Mutex<Option<Arc<bridge::EyesLink>>>,
     /// When a human marked themselves present (unix ms; 0 = not marked). See `presence`.
     pub present_since_ms: AtomicU64,
     journal: Mutex<Journal>,
@@ -55,10 +67,35 @@ impl Hub {
             asks: Mutex::new(HashMap::new()),
             paused: AtomicBool::new(false),
             last_human_ms: AtomicU64::new(0),
+            last_relay_human_ms: AtomicU64::new(0),
+            bridge_warn_ms: AtomicU64::new(0),
+            pause_backend: Mutex::new(None),
+            eyes: Mutex::new(None),
             present_since_ms: AtomicU64::new(0),
             journal: Mutex::new(Journal::new(journal_dir)),
             transcripts: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Pause, resume or toggle the brain ("pause" | "resume" | "toggle").
+    pub fn pause(&self, op: &str, uid: Option<u32>) -> Result<bool> {
+        if let Some(b) = self.pause_backend.lock().unwrap().as_ref() {
+            return b(op);
+        }
+        brain::set_paused(self, op, uid)
+    }
+
+    pub fn set_pause_backend(&self, b: PauseBackend) {
+        *self.pause_backend.lock().unwrap() = Some(b);
+    }
+
+    /// One request to the Windows Bridge app over `/eyes` (one at a time).
+    pub async fn eyes_request(&self, req: theos_bridge_proto::EyesReq, timeout: Duration) -> Result<theos_bridge_proto::EyesResp> {
+        let link = self.eyes.lock().unwrap().clone();
+        match link {
+            Some(l) => l.request(req, timeout).await,
+            None => anyhow::bail!("Bridge not connected"),
+        }
     }
 
     /// Stamp, journal and broadcast an event.
@@ -230,6 +267,15 @@ pub async fn run() -> Result<()> {
     tokio::spawn(presence::run(hub.clone()));
     let unix = tokio::spawn(unix::serve(hub.clone()));
     let http = tokio::spawn(http::serve(hub.clone()));
+    // The Windows VM's Bridge: only when this boot has a VM (the windows-vm specialisation).
+    if std::path::Path::new(crate::vm::CONFIG_PATH).exists() {
+        let bridge_hub = hub.clone();
+        tokio::spawn(async move {
+            if let Err(e) = bridge::serve(bridge_hub).await {
+                eprintln!("theosd: bridge listener stopped: {e:#}");
+            }
+        });
+    }
 
     tokio::select! {
         r = unix => r??,

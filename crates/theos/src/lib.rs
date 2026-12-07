@@ -13,5 +13,6 @@ pub mod event;
 pub mod guard;
 pub mod paths;
 pub mod probe;
+pub mod vm;
 
 pub use event::Event;

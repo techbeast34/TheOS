@@ -10,11 +10,15 @@
 
 let
   path = /etc/theos-local/default.nix;
+  # The Windows VM's values (theos.vm.windows.*) sit in their own file so a
+  # checkout that does not know those options yet can keep importing default.nix.
+  vmPath = /etc/theos-local/vm-windows.nix;
   impure = builtins ? currentSystem;
   present = impure && builtins.pathExists path;
+  vmPresent = impure && builtins.pathExists vmPath;
 in
 {
-  imports = lib.optional present path;
+  imports = lib.optional present path ++ lib.optional vmPresent vmPath;
   warnings = lib.optional (!impure)
     "TheOS: pure evaluation, so /etc/theos-local/default.nix was not loaded. Use `theos gen switch` (or pass --impure).";
 }

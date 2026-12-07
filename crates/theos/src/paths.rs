@@ -12,6 +12,11 @@ pub fn socket() -> PathBuf {
     env_or("THEOS_SOCK", "/run/theos/bus.sock").into()
 }
 
+/// Screenshots of the Windows VM (RAM-backed, group theos-vm).
+pub fn vm_shots_dir() -> PathBuf {
+    env_or("THEOS_VM_SHOTS", "/run/theos/vm/shots").into()
+}
+
 /// Daemon state: journal, screenshots.
 pub fn state_dir() -> PathBuf {
     env_or("THEOS_STATE", "/var/lib/theos").into()

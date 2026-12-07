@@ -45,6 +45,9 @@ pub enum InputCmd {
         button: String,
         #[arg(short, long)]
         double: bool,
+        /// With --vm: X Y are pixels of the last `theos vm shot` PNG (mapped through its origin and scale).
+        #[arg(long)]
+        image: bool,
     },
     /// Scroll (positive = down).
     Scroll { amount: i32 },
@@ -277,7 +280,8 @@ pub fn input(cmd: InputCmd) -> Out {
             dispatch(&["movecursor", &x.to_string(), &y.to_string()])?;
             ("move", format!("{x},{y}"), json!({"action": "move", "x": x, "y": y}))
         }
-        InputCmd::Click { x, y, button, double } => {
+        InputCmd::Click { x, y, button, double, image } => {
+            anyhow::ensure!(!image, "--image maps a `theos vm shot` pixel: use it with --vm");
             if let (Some(x), Some(y)) = (x, y) {
                 dispatch(&["movecursor", &x.to_string(), &y.to_string()])?;
             }

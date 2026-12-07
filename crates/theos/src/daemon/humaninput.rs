@@ -82,6 +82,21 @@ pub fn is_activity(batch: &[u8]) -> bool {
     pressed || displacement(dx, dy) >= MIN_MOVE
 }
 
+/// A human touched `source` (an evdev device name, or e.g. "usbrelay:kbd"):
+/// remember when, and announce it on the bus after a quiet spell.
+pub fn note_human(hub: &Hub, source: &str) {
+    let now = now_ms();
+    if source.starts_with("usbrelay:") {
+        hub.last_relay_human_ms.store(now, Ordering::Relaxed);
+    }
+    let before = hub.last_human_ms.swap(now, Ordering::Relaxed);
+    if now.saturating_sub(before) >= ANNOUNCE_AFTER_IDLE_MS {
+        hub.emit(Event::new("human.input").title("Human input")
+            .text(format!("A human is using the {source}"))
+            .data(json!({"device": source})));
+    }
+}
+
 fn device_name(event_path: &Path) -> Option<String> {
     let node = event_path.file_name()?.to_string_lossy().into_owned();
     std::fs::read_to_string(format!("/sys/class/input/{node}/device/name")).ok().map(|s| s.trim().to_string())
@@ -102,13 +117,7 @@ fn watch_device(hub: Arc<Hub>, path: PathBuf, name: String, live: Arc<Mutex<Hash
             }
             (wx, wy) = (wx.saturating_add(dx), wy.saturating_add(dy));
             if pressed || displacement(wx, wy) >= MIN_MOVE {
-                let now = now_ms();
-                let before = hub.last_human_ms.swap(now, Ordering::Relaxed);
-                if now.saturating_sub(before) >= ANNOUNCE_AFTER_IDLE_MS {
-                    hub.emit(Event::new("human.input").title("Human input")
-                        .text(format!("A human is using the {name}"))
-                        .data(json!({"device": name})));
-                }
+                note_human(&hub, &name);
             }
         }
     }
@@ -146,6 +155,17 @@ mod tests {
         v.extend(code.to_ne_bytes());
         v.extend(value.to_ne_bytes());
         v
+    }
+
+    #[test]
+    fn note_human_sets_last_and_debounces_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().to_path_buf());
+        assert_eq!(hub.last_human_ms.load(Ordering::Relaxed), 0);
+        note_human(&hub, "usbrelay:kbd");
+        assert!(hub.last_human_ms.load(Ordering::Relaxed) > 0);
+        note_human(&hub, "usbrelay:kbd");
+        assert_eq!(hub.history(10, &["human.input".into()]).len(), 1);
     }
 
     #[test]
