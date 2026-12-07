@@ -351,7 +351,12 @@ in
     }];
 
     # Built only on demand (`theos-vm-prepare`), never as part of a system closure.
-    system.build.windowsVm = { firmware = ovmf.fd; inherit bridgeInstaller; };
+    # One plain output, so `nix build --out-link firmware` makes exactly `firmware`
+    # (a multi-output `.fd` makes `firmware-fd`, which the first VM start tripped over).
+    system.build.windowsVm = {
+      firmware = pkgs.runCommand "ovmf-stealth-firmware" { } "ln -s ${ovmf.fd} $out";
+      inherit bridgeInstaller;
+    };
     # In the normal boot too, so the firmware can be built before the first windows-vm boot.
     # A script only: neither the firmware nor the installer enters the closure.
     environment.systemPackages = [ prepare ];
@@ -359,9 +364,16 @@ in
     specialisation.windows-vm.configuration = {
       system.nixos.tags = [ "windows-vm" ];
 
+      # Without this, VFIO refuses every device under this board's IVMD exclusion ranges
+      # ("Firmware has requested this device have a 1:1 IOMMU mapping"). See the patch header.
+      boot.kernelPatches = [{
+        name = "amd-iommu-ivmd-exclusion-reserved";
+        patch = ../../patches/amd-iommu-ivmd-exclusion-reserved.patch;
+      }];
+
       # ── Devices: vfio-pci takes the GPU at boot; the NVMe and Wi-Fi are bound at VM start.
       boot.kernelParams = [
-        "amd_iommu=on" "iommu=pt"
+        "iommu=pt"
         "vfio-pci.ids=${lib.concatMapStringsSep "," (g: g.ids) cfg.gpu}"
         "default_hugepagesz=1G" "hugepagesz=1G" "hugepages=${toString cfg.memGiB}"
       ];
@@ -420,7 +432,7 @@ in
       users.groups.theos-vm = { };
       users.users.claude.extraGroups = [ "theos-vm" ];
 
-      environment.etc."theos/vm-windows.json".source = vmConfigJson;
+      environment.etc."theos-vm/vm-windows.json".source = vmConfigJson;
       system.systemBuilderCommands = ''
         ln -s ${configCheck} $out/vm-windows-config-check
       '';

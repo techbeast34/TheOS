@@ -2,3 +2,5 @@ target/
 result
 result-*
 *.qcow2
+# Machine-specific VM config that an older build linked into the repo folder (now /etc/theos-vm)
+vm-windows.json

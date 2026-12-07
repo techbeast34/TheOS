@@ -2,11 +2,20 @@
 //! OEM strings as the real firmware (stealth profile).
 
 /// OEMID (bytes 10..16) and OEM table id (bytes 16..24) of an ACPI table
-/// header such as the host's FACP. Returned verbatim, trailing spaces
-/// included: QEMU wants exactly 6 and 8 characters. Non-UTF-8 bytes become
-/// U+FFFD; a short table yields empty strings.
+/// header such as the host's FACP. Trailing spaces are kept; trailing NULs are
+/// dropped, because an argv string cannot carry them (this board's table id is
+/// "A M I \0\0": the NULs cut QEMU's -machine option short) and QEMU pads a
+/// short id back out with NULs. Non-UTF-8 bytes become U+FFFD; a short table
+/// yields empty strings.
 pub fn host_acpi_ids(facp: &[u8]) -> (String, String) {
-    let field = |a: usize, b: usize| facp.get(a..b).map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+    let field = |a: usize, b: usize| {
+        facp.get(a..b)
+            .map(|s| {
+                let n = s.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
+                String::from_utf8_lossy(&s[..n]).into_owned()
+            })
+            .unwrap_or_default()
+    };
     (field(10, 16), field(16, 24))
 }
 
@@ -58,6 +67,16 @@ mod tests {
     #[test]
     fn ids_are_returned_verbatim() {
         assert_eq!(host_acpi_ids(&header()), ("ALASKA".to_string(), "A M I   ".to_string()));
+    }
+
+    #[test]
+    fn trailing_nuls_are_dropped() {
+        // This board's FACP: OEM table id "A M I " padded with two NULs.
+        let mut h = header();
+        h[16..24].copy_from_slice(b"A M I \0\0");
+        assert_eq!(host_acpi_ids(&h).1, "A M I ");
+        h[16..24].copy_from_slice(&[0; 8]);
+        assert_eq!(host_acpi_ids(&h).1, "");
     }
 
     #[test]

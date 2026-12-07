@@ -192,6 +192,11 @@ pub enum Cmd {
         /// fresh one, e.g. after updating TheOS. Leaves Claude's terminal alone.
         #[arg(long)]
         restart: bool,
+        /// Only start Claude (the armed resume prompt, else the brain) unless
+        /// one is already running, then exit. Run at login by
+        /// theos-claude.service so Claude starts without a monitor too.
+        #[arg(long)]
+        claude: bool,
     },
     /// Check every TheOS component.
     Doctor,
@@ -262,7 +267,15 @@ pub fn main() {
         Cmd::Gen { cmd } => nixos::gen(cmd),
         Cmd::Snap { cmd } => nixos::snap(cmd),
         Cmd::Hook => hook::run(),
-        Cmd::Session { plan, restart } => if restart { session::restart() } else { session::run(plan) },
+        Cmd::Session { plan, restart, claude } => {
+            if claude {
+                Ok(serde_json::json!({"ok": true, "resume": session::start_claude()}))
+            } else if restart {
+                session::restart()
+            } else {
+                session::run(plan)
+            }
+        }
         Cmd::Doctor => system::doctor(),
         Cmd::BootCheck { esp } => crate::bootfiles::check_privileged(&esp),
         Cmd::Desktop { cmd } => health::run(cmd),
