@@ -65,10 +65,13 @@ fn blocked(io: &mut dyn Io, action: &str, why: String, data: Value) {
 /// Move the guest's pointer onto (x, y) by relative moves through the mouse relay. The guest's
 /// pointer acceleration is unknown (and not linear), so each round measures how far the last move
 /// really went and scales the next one by that gain. Gives up (no click) after [`AIM_MOVES`].
-fn aim(io: &mut dyn Io, cfg: &Cfg, x: i32, y: i32) -> Result<(i32, i32)> {
+fn aim(io: &mut dyn Io, cfg: &Cfg, action: &str, x: i32, y: i32) -> Result<(i32, i32)> {
     let mut gain = 1.0f64;
     let mut prev: Option<((i32, i32), (i32, i32))> = None; // (cursor before, move sent)
     for round in 0..=AIM_MOVES {
+        if round > 0 {
+            guard(io, cfg, action)?;
+        }
         let (cx, cy) = io.cursor()?;
         if let Some(((px, py), (sx, sy))) = prev {
             let sent2 = (sx as f64).powi(2) + (sy as f64).powi(2);
@@ -95,9 +98,10 @@ fn aim(io: &mut dyn Io, cfg: &Cfg, x: i32, y: i32) -> Result<(i32, i32)> {
     unreachable!()
 }
 
-/// `theos input --vm …`.
-pub fn input_with(io: &mut dyn Io, cfg: &Cfg, cmd: InputCmd) -> Out {
-    let action = action_name(&cmd);
+/// Refuse while a human is driving or an online game is in the foreground. Called before the
+/// first send and again before every later send of a multi-step action, so a human who sits down
+/// mid-click or mid-sentence stops us within one step.
+pub fn guard(io: &mut dyn Io, cfg: &Cfg, action: &str) -> Result<()> {
     if let Some(ms) = io.human_idle_ms().filter(|ms| *ms < HUMAN_GRACE_MS) {
         blocked(io, action, "a human is using the mouse or keyboard".into(), json!({"action": action, "human_idle_ms": ms, "vm": true}));
         bail!("a human is using the mouse or keyboard right now ({:.1}s ago), so `theos input --vm {action}` stopped instead of fighting them. Let them drive: wait for them, or ask them to do the step.", ms as f64 / 1000.0);
@@ -108,10 +112,31 @@ pub fn input_with(io: &mut dyn Io, cfg: &Cfg, cmd: InputCmd) -> Out {
             bail!("{fg} is in the foreground and is on the owner's online-games list: `theos input --vm` refuses so anti-cheat never sees automated input. Ask the owner.");
         }
     }
+    Ok(())
+}
+
+/// Text per relay command, and notches per scroll command: the lockout is re-checked between.
+const TEXT_CHUNK: usize = 8;
+const SCROLL_CHUNK: i32 = 5;
+/// Same cap as the relay's own.
+pub const MAX_TEXT: usize = 10_000;
+pub const MAX_SCROLL: i32 = 50;
+
+/// `theos input --vm …`.
+pub fn input_with(io: &mut dyn Io, cfg: &Cfg, cmd: InputCmd) -> Out {
+    let action = action_name(&cmd);
+    guard(io, cfg, action)?;
     let (title, text, data) = match cmd {
         InputCmd::Type { text } => {
             let t = text.join(" ");
-            io.relay(&cfg.keyboard, &json!({"text": t}))?;
+            anyhow::ensure!(t.chars().count() <= MAX_TEXT, "text too long (max {MAX_TEXT} characters)");
+            let chars: Vec<char> = t.chars().collect();
+            for (i, chunk) in chars.chunks(TEXT_CHUNK).enumerate() {
+                if i > 0 {
+                    guard(io, cfg, action)?;
+                }
+                io.relay(&cfg.keyboard, &json!({"text": chunk.iter().collect::<String>()}))?;
+            }
             ("type", t.clone(), json!({"action": "type", "text": t, "vm": true}))
         }
         InputCmd::Key { combo } => {
@@ -120,15 +145,16 @@ pub fn input_with(io: &mut dyn Io, cfg: &Cfg, cmd: InputCmd) -> Out {
             ("key", combo.clone(), json!({"action": "key", "combo": combo, "vm": true}))
         }
         InputCmd::Move { x, y } => {
-            let (cx, cy) = aim(io, cfg, x, y)?;
+            let (cx, cy) = aim(io, cfg, action, x, y)?;
             ("move", format!("{cx},{cy}"), json!({"action": "move", "x": cx, "y": cy, "vm": true}))
         }
         InputCmd::Click { x, y, button, double } => {
             let at = match (x, y) {
-                (Some(x), Some(y)) => Some(aim(io, cfg, x, y)?),
+                (Some(x), Some(y)) => Some(aim(io, cfg, action, x, y)?),
                 _ => None,
             };
             for _ in 0..if double { 2 } else { 1 } {
+                guard(io, cfg, action)?; // a human may have arrived while the pointer was moving
                 io.relay(&cfg.mouse, &json!({"button": button}))?;
             }
             let pos = at.map(|(x, y)| format!(" @ {x},{y}")).unwrap_or_default();
@@ -137,7 +163,18 @@ pub fn input_with(io: &mut dyn Io, cfg: &Cfg, cmd: InputCmd) -> Out {
         }
         InputCmd::Scroll { amount } => {
             // The relay's HID wheel is positive = up; the CLI's amount is positive = down.
-            io.relay(&cfg.mouse, &json!({"scroll": -amount}))?;
+            anyhow::ensure!(amount.unsigned_abs() <= MAX_SCROLL as u32, "scroll too large (max {MAX_SCROLL} notches)");
+            let mut left = amount;
+            let mut first = true;
+            while left != 0 {
+                if !first {
+                    guard(io, cfg, action)?;
+                }
+                first = false;
+                let n = left.clamp(-SCROLL_CHUNK, SCROLL_CHUNK);
+                io.relay(&cfg.mouse, &json!({"scroll": n.saturating_neg()}))?;
+                left -= n;
+            }
             ("scroll", amount.to_string(), json!({"action": "scroll", "amount": amount, "vm": true}))
         }
     };
@@ -154,8 +191,21 @@ fn relay_dir() -> PathBuf {
 
 /// Cached by whatever watches the guest's foreground window (TODO: nothing writes this yet; the
 /// online-games refusal works as soon as something does). One exe name, e.g. `Fortnite.exe`.
+/// Only trusted while its mtime is under 10 s old, so the writer must refresh it at least that often.
 fn foreground_file() -> PathBuf {
     std::env::var("THEOS_VM_FOREGROUND").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/run/theos/vm/foreground".into()).into()
+}
+
+/// The foreground file is a cache: a name older than this is stale and ignored (so a game that
+/// was closed long ago cannot block input forever, and a writer that died stops mattering).
+pub const FOREGROUND_MAX_AGE: Duration = Duration::from_secs(10);
+
+pub fn read_foreground(p: &Path, max_age: Duration) -> Option<String> {
+    let age = std::fs::metadata(p).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    if age > max_age {
+        return None;
+    }
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 struct Real;
@@ -190,7 +240,7 @@ impl Io for Real {
         }
     }
     fn foreground(&mut self) -> Option<String> {
-        std::fs::read_to_string(foreground_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        read_foreground(&foreground_file(), FOREGROUND_MAX_AGE)
     }
     fn emit(&mut self, ev: Event) {
         emit(ev);
@@ -222,25 +272,39 @@ pub fn ui(depth: u32) -> Out {
     }
 }
 
-pub fn invoke(path: &str, action: &str) -> Out {
-    match eyes(&EyesReq::Invoke { path: path.into(), action: action.into() })? {
-        EyesResp::Ok => Ok(json!({"ok": true})),
+/// Invoking a UIA element acts on the guest like a click, so it obeys the same lockout and
+/// online-games refusal as `input --vm`, and shows up on HANDS as `act.input.invoke`.
+pub fn invoke_with(io: &mut dyn Io, cfg: &Cfg, path: &str, action: &str, ask: &mut dyn FnMut(&EyesReq) -> Result<EyesResp>) -> Out {
+    guard(io, cfg, "invoke")?;
+    match ask(&EyesReq::Invoke { path: path.into(), action: action.into() })? {
+        EyesResp::Ok => {
+            io.emit(Event::new("act.input.invoke").title("invoke").text(format!("{action} {path}")).data(json!({"action": "invoke", "path": path, "uia_action": action, "vm": true})));
+            Ok(json!({"ok": true}))
+        }
         other => bail!("unexpected Bridge reply: {other:?}"),
     }
+}
+
+pub fn invoke(path: &str, action: &str) -> Out {
+    let cfg = real_cfg()?;
+    invoke_with(&mut Real, &cfg, path, action, &mut eyes)
 }
 
 fn config() -> Result<super::args::VmConfig> {
     super::args::VmConfig::load(Path::new(super::CONFIG_PATH))
 }
 
-/// `theos input --vm`.
-pub fn input(cmd: InputCmd) -> Out {
+fn real_cfg() -> Result<Cfg> {
     let c = config()?;
     for n in [KEYBOARD, MOUSE] {
         anyhow::ensure!(c.usb.iter().any(|u| u.name == n), "{} has no usb relay named {n:?}", super::CONFIG_PATH);
     }
-    let cfg = Cfg { keyboard: KEYBOARD.into(), mouse: MOUSE.into(), online_games: c.online_games };
-    input_with(&mut Real, &cfg, cmd)
+    Ok(Cfg { keyboard: KEYBOARD.into(), mouse: MOUSE.into(), online_games: c.online_games })
+}
+
+/// `theos input --vm`.
+pub fn input(cmd: InputCmd) -> Out {
+    input_with(&mut Real, &real_cfg()?, cmd)
 }
 
 // ───────────────────────────── dump and pcap ─────────────────────────────
@@ -287,7 +351,7 @@ fn qmp_call(r: &mut BufReader<UnixStream>, w: &mut UnixStream, cmd: Value) -> Re
 
 /// QMP `dump-guest-memory` (ELF, no paging: guest page tables are not walked, so it cannot fault
 /// or hang on them) into `<dir>/<ts>.elf`, then poll `query-dump` until it finishes.
-pub fn dump_with(qmp: &Path, dir: &Path, ts: &str, size: u64, free: FreeFn, poll: Duration) -> Out {
+pub fn dump_with(qmp: &Path, dir: &Path, ts: &str, size: u64, free: FreeFn, poll: Duration, deadline: Duration) -> Out {
     make_dir(dir)?;
     let need = size + size / 10;
     let have = free(dir)?;
@@ -302,7 +366,9 @@ pub fn dump_with(qmp: &Path, dir: &Path, ts: &str, size: u64, free: FreeFn, poll
     qmp_call(&mut r, &mut w, json!({"execute": "dump-guest-memory", "arguments": {
         "paging": false, "protocol": format!("file:{}", path.display()), "detach": true}}))?;
     emit(Event::new("act.vm.dump").title("memory dump").text(path.display().to_string()).data(json!({"path": path})));
+    let end = std::time::Instant::now() + deadline;
     loop {
+        anyhow::ensure!(std::time::Instant::now() < end, "memory dump still running after {}s; gave up waiting (QEMU may still be writing {})", deadline.as_secs(), path.display());
         let st = qmp_call(&mut r, &mut w, json!({"execute": "query-dump"}))?;
         match st["status"].as_str() {
             Some("completed") => break,
@@ -318,18 +384,22 @@ pub fn dump() -> Out {
     need_root("dump")?;
     let c = config()?;
     let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    dump_with(Path::new(super::args::QMP_SOCK), Path::new(DUMP_DIR), &ts, c.mem_gib as u64 * (1 << 30), &free_bytes, Duration::from_secs(2))
+    dump_with(Path::new(super::args::QMP_SOCK), Path::new(DUMP_DIR), &ts, c.mem_gib as u64 * (1 << 30), &free_bytes, Duration::from_secs(2), DUMP_DEADLINE)
 }
 
 /// tcpdump's location, fixed at build time (it runs as root): see nix/pkgs/theos.nix.
 const TCPDUMP_BIN: Option<&str> = option_env!("THEOS_TCPDUMP_BIN");
 
 pub const PCAP_MAX_SECS: u64 = 3600;
+/// Refuse to start a capture with less than this free.
+pub const PCAP_MIN_FREE: u64 = 1 << 30;
+/// Overall wait for a memory dump to finish.
+pub const DUMP_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// Passive capture (AF_PACKET): no promiscuous mode, no name resolution, stay root so the file
 /// can be written, flush per packet.
 pub fn pcap_args(tap: &str, file: &Path) -> Vec<String> {
-    ["-p", "-n", "-U", "-Z", "root", "-i", tap, "-w"].iter().map(|s| s.to_string()).chain([file.display().to_string()]).collect()
+    ["-p", "-n", "-U", "-Z", "root", "-C", "512", "-W", "8", "-i", tap, "-w"].iter().map(|s| s.to_string()).chain([file.display().to_string()]).collect()
 }
 
 pub fn pcap(secs: u64) -> Out {
@@ -338,6 +408,8 @@ pub fn pcap(secs: u64) -> Out {
     let c = config()?;
     let dir = Path::new(DUMP_DIR);
     make_dir(dir)?;
+    let have = free_bytes(dir)?;
+    anyhow::ensure!(have >= PCAP_MIN_FREE, "refusing to capture: {} has {have} bytes free, under {PCAP_MIN_FREE}", dir.display());
     let file = dir.join(format!("{}.pcap", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")));
     let bin = TCPDUMP_BIN.map(|d| format!("{}/tcpdump", d.trim_end_matches('/'))).unwrap_or_else(|| "tcpdump".into());
     let mut child = std::process::Command::new(&bin).args(pcap_args(&c.tap, &file)).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
@@ -346,13 +418,25 @@ pub fn pcap(secs: u64) -> Out {
     let end = std::time::Instant::now() + Duration::from_secs(secs);
     while std::time::Instant::now() < end {
         if let Some(st) = child.try_wait()? {
-            bail!("tcpdump exited early ({st}); does {} exist?", c.tap);
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut e, &mut err);
+            }
+            bail!("tcpdump exited early ({st}): {}", err.trim());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    child.wait()?;
-    Ok(json!({"path": file, "bytes": std::fs::metadata(&file).map(|m| m.len()).ok(), "secs": secs}))
+    let stop = std::time::Instant::now() + Duration::from_secs(10);
+    while child.try_wait()?.is_none() {
+        if std::time::Instant::now() >= stop {
+            let _ = child.kill(); // did not stop on SIGINT
+            child.wait()?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(json!({"path": file, "rotation": "files are <path>0 .. <path>7 (512 MB each, newest overwrite oldest)", "bytes": std::fs::metadata(&file).map(|m| m.len()).ok(), "secs": secs}))
 }
 
 #[cfg(test)]
@@ -369,10 +453,12 @@ mod tests {
         events: Vec<Event>,
         fg: Option<String>,
         reads: usize,
+        /// After this many relay sends, a human touches the mouse.
+        flip_after: Option<usize>,
     }
     impl Fake {
         fn new() -> Self {
-            Fake { idle: None, pos: (100.0, 100.0), gain: 1.5, sent: vec![], events: vec![], fg: None, reads: 0 }
+            Fake { idle: None, pos: (100.0, 100.0), gain: 1.5, sent: vec![], events: vec![], fg: None, reads: 0, flip_after: None }
         }
     }
     impl Io for Fake {
@@ -387,6 +473,9 @@ mod tests {
                 self.pos.1 += m[1].as_f64().unwrap() * self.gain;
             }
             self.sent.push((name.into(), cmd.clone()));
+            if self.flip_after == Some(self.sent.len()) {
+                self.idle = Some(10);
+            }
             Ok(())
         }
         fn foreground(&mut self) -> Option<String> { self.fg.clone() }
@@ -504,7 +593,7 @@ mod tests {
         let (sock, h) = fake_qmp(d.path());
         let dumps = d.path().join("dumps");
         let free = |_: &Path| -> Result<u64> { Ok(1 << 40) };
-        let out = dump_with(&sock, &dumps, "20261206T101500", 1000, &free, std::time::Duration::from_millis(1)).unwrap();
+        let out = dump_with(&sock, &dumps, "20261206T101500", 1000, &free, std::time::Duration::from_millis(1), std::time::Duration::from_secs(60)).unwrap();
         let want = dumps.join("20261206T101500.elf");
         assert_eq!(out["path"], want.to_str().unwrap());
         let got = h.join().unwrap();
@@ -517,12 +606,95 @@ mod tests {
     }
 
     #[test]
+    fn lockout_is_rechecked_inside_the_closed_loop() {
+        let mut io = Fake::new();
+        io.flip_after = Some(1); // a human arrives right after the first move
+        let e = input_with(&mut io, &cfg(), click(1000, 400)).unwrap_err().to_string();
+        assert!(e.contains("human is using"), "{e}");
+        assert_eq!(io.sent.len(), 1, "no second move, no click");
+        assert!(io.events.iter().any(|e| e.kind == "act.input.blocked"));
+    }
+
+    #[test]
+    fn lockout_is_rechecked_before_the_click_and_the_second_click() {
+        // Already on target, so the only sends are buttons: flip after the first click of a double.
+        let mut io = Fake::new();
+        io.pos = (200.0, 200.0);
+        io.flip_after = Some(1);
+        let e = input_with(&mut io, &cfg(), InputCmd::Click { x: Some(200), y: Some(200), button: "left".into(), double: true });
+        assert!(e.is_err());
+        assert_eq!(io.sent.len(), 1, "second click not sent");
+        // And flipping during the aim stops before the button.
+        let mut io = Fake::new();
+        io.flip_after = Some(2);
+        assert!(input_with(&mut io, &cfg(), click(900, 900)).is_err());
+        assert!(io.sent.iter().all(|(_, c)| c.get("button").is_none()));
+    }
+
+    #[test]
+    fn long_text_and_scroll_are_chunked_and_stop_mid_run() {
+        let mut io = Fake::new();
+        input_with(&mut io, &cfg(), InputCmd::Type { text: vec!["abcdefghijklmnopqrstu".into()] }).unwrap();
+        let parts: Vec<&str> = io.sent.iter().map(|(_, c)| c["text"].as_str().unwrap()).collect();
+        assert_eq!(parts, ["abcdefgh", "ijklmnop", "qrstu"]);
+        let mut io = Fake::new();
+        io.flip_after = Some(1);
+        assert!(input_with(&mut io, &cfg(), InputCmd::Type { text: vec!["abcdefghijklmnopqrstu".into()] }).is_err());
+        assert_eq!(io.sent.len(), 1, "stopped after the first chunk");
+        // Scroll: 12 notches up = chunks 5,5,2 (sign flipped); stops when a human arrives.
+        let mut io = Fake::new();
+        input_with(&mut io, &cfg(), InputCmd::Scroll { amount: -12 }).unwrap();
+        let v: Vec<i64> = io.sent.iter().map(|(_, c)| c["scroll"].as_i64().unwrap()).collect();
+        assert_eq!(v, [5, 5, 2]);
+        let mut io = Fake::new();
+        io.flip_after = Some(1);
+        assert!(input_with(&mut io, &cfg(), InputCmd::Scroll { amount: 12 }).is_err());
+        assert_eq!(io.sent.len(), 1);
+        // Caps.
+        let mut io = Fake::new();
+        assert!(input_with(&mut io, &cfg(), InputCmd::Scroll { amount: 51 }).is_err());
+        assert!(input_with(&mut io, &cfg(), InputCmd::Scroll { amount: i32::MIN }).is_err());
+        assert!(input_with(&mut io, &cfg(), InputCmd::Type { text: vec!["x".repeat(MAX_TEXT + 1)] }).is_err());
+        assert!(io.sent.is_empty());
+    }
+
+    #[test]
+    fn invoke_obeys_lockout_and_online_games_and_emits_input() {
+        let mut ask = |_: &EyesReq| -> Result<EyesResp> { Ok(EyesResp::Ok) };
+        let mut io = Fake::new();
+        io.idle = Some(5);
+        assert!(invoke_with(&mut io, &cfg(), "0/1", "invoke", &mut ask).is_err());
+        assert!(io.events.iter().any(|e| e.kind == "act.input.blocked"));
+        let mut io = Fake::new();
+        io.fg = Some("Fortnite.exe".into());
+        let mut called = false;
+        let mut ask2 = |_: &EyesReq| -> Result<EyesResp> { called = true; Ok(EyesResp::Ok) };
+        assert!(invoke_with(&mut io, &cfg(), "0/1", "invoke", &mut ask2).is_err());
+        assert!(!called, "the Bridge is never asked");
+        let mut io = Fake::new();
+        invoke_with(&mut io, &cfg(), "0/1", "invoke", &mut ask).unwrap();
+        assert!(io.events.iter().any(|e| e.kind == "act.input.invoke"));
+    }
+
+    #[test]
+    fn stale_foreground_file_is_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("foreground");
+        std::fs::write(&f, "Fortnite.exe\n").unwrap();
+        assert_eq!(read_foreground(&f, Duration::from_secs(10)).as_deref(), Some("Fortnite.exe"));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(read_foreground(&f, Duration::from_millis(1)), None);
+        assert_eq!(read_foreground(&d.path().join("none"), Duration::from_secs(10)), None);
+    }
+
+    #[test]
     fn pcap_is_passive_and_bounded() {
         let a = pcap_args("tapvm0", Path::new("/x/a.pcap"));
         assert!(a.contains(&"-p".into()) && !a.contains(&"-P".into()));
         assert_eq!(a.windows(2).find(|w| w[0] == "-i").unwrap()[1], "tapvm0");
         assert_eq!(a.last().unwrap(), "/x/a.pcap");
         assert_eq!(PCAP_MAX_SECS, 3600);
+        assert!(a.join(" ").contains("-C 512 -W 8"));
     }
 
     #[test]
@@ -530,11 +702,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("never.sock"); // must not even be connected to
         let free = |_: &Path| -> Result<u64> { Ok(1099) }; // size 1000 + 10% = 1100
-        let e = dump_with(&sock, &d.path().join("dumps"), "t", 1000, &free, std::time::Duration::from_millis(1)).unwrap_err().to_string();
+        let e = dump_with(&sock, &d.path().join("dumps"), "t", 1000, &free, std::time::Duration::from_millis(1), std::time::Duration::from_secs(60)).unwrap_err().to_string();
         assert!(e.contains("free") && e.contains("1100"), "{e}");
         let free = |_: &Path| -> Result<u64> { Ok(1100) };
         // Exactly enough passes the check (then fails on the missing socket).
-        let e = dump_with(&sock, &d.path().join("dumps"), "t", 1000, &free, std::time::Duration::from_millis(1)).unwrap_err().to_string();
+        let e = dump_with(&sock, &d.path().join("dumps"), "t", 1000, &free, std::time::Duration::from_millis(1), std::time::Duration::from_secs(60)).unwrap_err().to_string();
         assert!(!e.contains("free"), "{e}");
     }
 }

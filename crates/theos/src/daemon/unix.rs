@@ -165,14 +165,12 @@ async fn vm_eyes(hub: &Hub, req: &Value, shots: &std::path::Path, uid: Option<u3
     };
     let resp = match hub.eyes_request(eyes_req, EYES_TIMEOUT).await {
         Ok(r) => r,
-        Err(e) => return json!({"ok": false, "error": e.to_string()}),
+        Err(e) => {
+            note_eyes(hub, kind, &what, uid, Some(&e.to_string()));
+            return json!({"ok": false, "error": e.to_string()});
+        }
     };
-    if kind != "cursor" {
-        // The cursor is polled in loops; everything else is something HANDS should show.
-        let mut ev = Event::new(format!("act.vm.{kind}")).title(format!("vm {kind}")).text(what);
-        ev.uid = uid;
-        hub.emit(ev);
-    }
+    note_eyes(hub, kind, &what, uid, if let EyesResp::Err(e) = &resp { Some(e) } else { None });
     match resp {
         EyesResp::Png(bytes) => match save_shot(shots, &bytes) {
             Ok(path) => json!({"ok": true, "path": path, "bytes": bytes.len()}),
@@ -181,6 +179,20 @@ async fn vm_eyes(hub: &Hub, req: &Value, shots: &std::path::Path, uid: Option<u3
         EyesResp::Err(e) => json!({"ok": false, "error": e}),
         other => json!({"ok": true, "resp": other}),
     }
+}
+
+/// Show a Bridge request on HANDS (not the cursor polls), with the error when it failed.
+fn note_eyes(hub: &Hub, kind: &str, what: &str, uid: Option<u32>, err: Option<&str>) {
+    if kind == "cursor" {
+        return;
+    }
+    let text = match err {
+        Some(e) => format!("{what}: failed: {e}"),
+        None => what.to_string(),
+    };
+    let mut ev = Event::new(format!("act.vm.{kind}")).title(format!("vm {kind}")).text(text).data(json!({"error": err}));
+    ev.uid = uid;
+    hub.emit(ev);
 }
 
 fn save_shot(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf> {
@@ -293,6 +305,8 @@ mod tests {
         let v = call(&hub, r#"{"op":"vm_eyes","req":{"type":"shot","scale":0.5}}"#).await;
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"], "Bridge not connected");
+        let evs = hub.history(10, &["act.vm.shot".into()]);
+        assert!(evs.len() == 1 && evs[0].text.contains("failed: Bridge not connected"), "{evs:?}");
         let v = call(&hub, r#"{"op":"vm_eyes","req":{"type":"nope"}}"#).await;
         assert_eq!(v["ok"], false, "{v}");
     }
