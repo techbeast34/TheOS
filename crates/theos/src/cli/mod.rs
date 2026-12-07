@@ -155,6 +155,9 @@ pub enum Cmd {
     },
     /// Inject keyboard and mouse input.
     Input {
+        /// Send to the Windows VM (through the USB relays) instead of this desktop.
+        #[arg(long, global = true)]
+        vm: bool,
         #[command(subcommand)]
         cmd: desktop::InputCmd,
     },
@@ -248,7 +251,7 @@ pub fn main() {
             Some(DisplaysCmd::Open) => displays::open(),
         },
         Cmd::Screen { cmd } => desktop::screen(cmd),
-        Cmd::Input { cmd } => desktop::input(cmd),
+        Cmd::Input { vm, cmd } => if vm { crate::vm::hands::input(cmd) } else { desktop::input(cmd) },
         Cmd::Win { cmd } => desktop::win(cmd),
         Cmd::Gen { cmd } => nixos::gen(cmd),
         Cmd::Snap { cmd } => nixos::snap(cmd),

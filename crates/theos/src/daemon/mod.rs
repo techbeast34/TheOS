@@ -46,8 +46,8 @@ pub struct Hub {
     pub bridge_warn_ms: AtomicU64,
     /// Replaces `brain::set_paused` (tests: a fake that records calls, never touching a cgroup).
     pause_backend: Mutex<Option<PauseBackend>>,
-    /// The Windows app's `/eyes` websocket, when connected (used by the screen-capture work).
-    pub eyes: Mutex<Option<tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>>>,
+    /// The Windows app's `/eyes` websocket, when connected (a request/response channel: see `Hub::eyes_request`).
+    pub eyes: Mutex<Option<Arc<bridge::EyesLink>>>,
     /// When a human marked themselves present (unix ms; 0 = not marked). See `presence`.
     pub present_since_ms: AtomicU64,
     journal: Mutex<Journal>,
@@ -87,6 +87,15 @@ impl Hub {
 
     pub fn set_pause_backend(&self, b: PauseBackend) {
         *self.pause_backend.lock().unwrap() = Some(b);
+    }
+
+    /// One request to the Windows Bridge app over `/eyes` (one at a time).
+    pub async fn eyes_request(&self, req: theos_bridge_proto::EyesReq, timeout: Duration) -> Result<theos_bridge_proto::EyesResp> {
+        let link = self.eyes.lock().unwrap().clone();
+        match link {
+            Some(l) => l.request(req, timeout).await,
+            None => anyhow::bail!("Bridge not connected"),
+        }
     }
 
     /// Stamp, journal and broadcast an event.

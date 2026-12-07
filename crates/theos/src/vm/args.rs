@@ -45,6 +45,9 @@ pub struct VmConfig {
     pub ovmf_code: String,
     pub ovmf_vars: String,
     pub stealth: bool,
+    /// Exe names (e.g. `Fortnite.exe`) of online games: `theos input --vm` refuses while one is in the foreground.
+    #[serde(default)]
+    pub online_games: Vec<String>,
 }
 
 impl VmConfig {
@@ -207,6 +210,7 @@ mod tests {
             ovmf_code: "/var/lib/theos/vm/OVMF_CODE.fd".into(),
             ovmf_vars: "/var/lib/theos/vm/OVMF_VARS.fd".into(),
             stealth,
+            online_games: vec![],
         }
     }
     fn argv(c: &VmConfig, ids: Option<(String, String)>) -> String {

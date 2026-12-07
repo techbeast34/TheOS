@@ -44,6 +44,7 @@ let
     ovmf_code = "${ovmf.fd}/FV/OVMF_CODE.fd";
     ovmf_vars = "${vmDir}/OVMF_VARS.fd";
     stealth = cfg.stealth;
+    online_games = cfg.onlineGames;
   };
   vmConfigJson = pkgs.writeText "vm-windows.json" (builtins.toJSON vmConfig);
 
@@ -266,6 +267,13 @@ in
       default = { };
       example = { keyboard = "1-10"; };
       description = "USB devices relayed into the guest: name -> sysfs port path. One `theos-usbrelay@<name>` unit each.";
+    };
+
+    onlineGames = lib.mkOption {
+      type = t.listOf t.str;
+      default = [ ];
+      example = [ "Fortnite.exe" ];
+      description = "Exe names of online games. `theos input --vm` refuses while one is the guest's foreground window (anti-cheat).";
     };
 
     nicMac = lib.mkOption { type = t.str; description = "MAC address of the guest's NIC."; };

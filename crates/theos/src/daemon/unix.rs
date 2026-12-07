@@ -1,6 +1,6 @@
 //! The bus: JSON-lines requests over a Unix socket.
 //!
-//! Ops: emit, subscribe, ask, answer, history, state, pause, resume, toggle, human_input.
+//! Ops: emit, subscribe, ask, answer, history, state, pause, resume, toggle, human_input, vm_eyes.
 
 use super::Hub;
 use crate::event::Event;
@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use std::io::Write;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -133,11 +134,87 @@ async fn handle(hub: Arc<Hub>, stream: UnixStream) -> Result<()> {
                 Ok(p) => json!({"ok": true, "paused": p}),
                 Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
             },
+            // Ask the Windows Bridge app something (shot, ui tree, invoke, cursor).
+            "vm_eyes" => vm_eyes(&hub, &req, &crate::paths::vm_shots_dir(), uid).await,
             other => json!({"ok": false, "error": format!("unknown op {other:?}")}),
         };
         write(&mut w, &reply).await?;
     }
     Ok(())
+}
+
+/// Host-side deadline for one Bridge request: just above the guest app's own 30 s.
+pub const EYES_TIMEOUT: Duration = Duration::from_secs(35);
+/// Shots kept in the (RAM-backed) shots directory.
+const KEEP_SHOTS: usize = 20;
+
+/// `{"op":"vm_eyes","req":<EyesReq>}`. PNG bytes never ride the bus: they are written to
+/// `shots` (0640, group theos-vm) and the reply carries `path`. Everything else comes back as
+/// `resp` (the EyesResp JSON); a guest `Err` is `ok:false`.
+async fn vm_eyes(hub: &Hub, req: &Value, shots: &std::path::Path, uid: Option<u32>) -> Value {
+    use theos_bridge_proto::{EyesReq, EyesResp};
+    let eyes_req: EyesReq = match serde_json::from_value(req.get("req").cloned().unwrap_or_default()) {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "error": format!("bad eyes request: {e}")}),
+    };
+    let (kind, what) = match &eyes_req {
+        EyesReq::Shot { scale } => ("shot", format!("screenshot at {scale}")),
+        EyesReq::UiTree { max_depth } => ("ui", format!("UI tree, depth {max_depth}")),
+        EyesReq::Invoke { path, action } => ("invoke", format!("{action} {path}")),
+        EyesReq::Cursor => ("cursor", String::new()),
+    };
+    let resp = match hub.eyes_request(eyes_req, EYES_TIMEOUT).await {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "error": e.to_string()}),
+    };
+    if kind != "cursor" {
+        // The cursor is polled in loops; everything else is something HANDS should show.
+        let mut ev = Event::new(format!("act.vm.{kind}")).title(format!("vm {kind}")).text(what);
+        ev.uid = uid;
+        hub.emit(ev);
+    }
+    match resp {
+        EyesResp::Png(bytes) => match save_shot(shots, &bytes) {
+            Ok(path) => json!({"ok": true, "path": path, "bytes": bytes.len()}),
+            Err(e) => json!({"ok": false, "error": format!("saving screenshot: {e:#}")}),
+        },
+        EyesResp::Err(e) => json!({"ok": false, "error": e}),
+        other => json!({"ok": true, "resp": other}),
+    }
+}
+
+fn save_shot(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
+    let gid = group_id("theos-vm");
+    if let Some(gid) = gid {
+        if let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) {
+            unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) };
+        }
+    }
+    let path = dir.join(format!("{}.png", super::humaninput::now_ms()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o640).open(&path)?;
+    f.write_all(png)?;
+    if let Some(gid) = gid {
+        if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) };
+        }
+    }
+    // Keep only the newest few: this directory lives in RAM.
+    let mut all: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+    all.sort_by_key(|p| p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0));
+    for old in all.iter().take(all.len().saturating_sub(KEEP_SHOTS)) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(path)
+}
+
+fn group_id(group: &str) -> Option<u32> {
+    std::fs::read_to_string("/etc/group").ok()?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.first() == Some(&group)).then(|| f.get(2)?.parse::<u32>().ok()).flatten()
+    })
 }
 
 fn strings(req: &Value, key: &str) -> Vec<String> {
@@ -195,5 +272,78 @@ mod tests {
         assert!(hub.last_human_ms.load(Ordering::Relaxed) > 0);
         drop(w);
         let _ = h.await;
+    }
+
+    async fn call(hub: &Arc<Hub>, line: &str) -> Value {
+        let (a, b) = UnixStream::pair().unwrap();
+        let h = tokio::spawn(handle(hub.clone(), b));
+        let (r, mut w) = a.into_split();
+        w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        BufReader::new(r).read_line(&mut out).await.unwrap();
+        drop(w);
+        let _ = h.await;
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn shot_without_bridge_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().to_path_buf());
+        let v = call(&hub, r#"{"op":"vm_eyes","req":{"type":"shot","scale":0.5}}"#).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "Bridge not connected");
+        let v = call(&hub, r#"{"op":"vm_eyes","req":{"type":"nope"}}"#).await;
+        assert_eq!(v["ok"], false, "{v}");
+    }
+
+    /// A fake Bridge: answers each request on the link with `answer(req)`.
+    fn fake_bridge(hub: &Arc<Hub>, answer: impl Fn(theos_bridge_proto::EyesReq) -> theos_bridge_proto::EyesResp + Send + 'static) {
+        use theos_bridge_proto::{EyesReply, EyesRequest};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let link = super::super::bridge::EyesLink::new(tx);
+        *hub.eyes.lock().unwrap() = Some(link.clone());
+        tokio::spawn(async move {
+            while let Some(axum::extract::ws::Message::Text(t)) = rx.recv().await {
+                let r: EyesRequest = serde_json::from_str(t.as_str()).unwrap();
+                let reply = serde_json::to_string(&EyesReply { id: r.id, resp: answer(r.req) }).unwrap();
+                link.on_frame(&reply);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn shot_goes_to_a_file_not_the_bus() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("j"));
+        fake_bridge(&hub, |_| theos_bridge_proto::EyesResp::Png(vec![0x89, b'P', b'N', b'G']));
+        let shots = dir.path().join("shots");
+        let v = vm_eyes(&hub, &json!({"req": {"type": "shot", "scale": 0.5}}), &shots, Some(1000)).await;
+        assert_eq!(v["ok"], true, "{v}");
+        let p = std::path::PathBuf::from(v["path"].as_str().unwrap());
+        assert!(p.starts_with(&shots));
+        assert_eq!(std::fs::read(&p).unwrap(), [0x89, b'P', b'N', b'G']);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(!v.to_string().contains("iVBOR"), "no image data on the bus");
+        assert!(hub.history(10, &["act.vm.shot".into()]).len() == 1);
+    }
+
+    #[tokio::test]
+    async fn guest_errors_and_trees_pass_through() {
+        use theos_bridge_proto::{EyesReq, EyesResp};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("j"));
+        fake_bridge(&hub, |r| match r {
+            EyesReq::UiTree { .. } => EyesResp::Tree(json!({"name": "Desktop"})),
+            EyesReq::Cursor => EyesResp::Cursor { x: 5, y: 6 },
+            _ => EyesResp::Err("busy".into()),
+        });
+        let s = dir.path().join("s");
+        assert_eq!(vm_eyes(&hub, &json!({"req": {"type": "ui_tree", "max_depth": 2}}), &s, None).await["resp"]["data"]["name"], "Desktop");
+        assert_eq!(vm_eyes(&hub, &json!({"req": {"type": "cursor"}}), &s, None).await["resp"]["data"], json!({"x": 5, "y": 6}));
+        assert!(hub.history(10, &["act.vm.cursor".into()]).is_empty(), "cursor polling is not noise on HANDS");
+        let v = vm_eyes(&hub, &json!({"req": {"type": "invoke", "path": "0", "action": "invoke"}}), &s, None).await;
+        assert_eq!((v["ok"].clone(), v["error"].clone()), (json!(false), json!("busy")));
     }
 }

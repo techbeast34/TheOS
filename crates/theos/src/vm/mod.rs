@@ -2,6 +2,7 @@
 
 pub mod acpi;
 pub mod bridge_installer;
+pub mod hands;
 pub mod args;
 pub mod preflight;
 
@@ -56,6 +57,26 @@ pub enum VmCmd {
         #[arg(long, default_value = bridge_installer::INSTALLER_DEFAULT)]
         installer: PathBuf,
     },
+    /// A screenshot of the Windows desktop (through the Bridge app). Prints {"path": PNG}.
+    Shot {
+        /// Scale factor, 0 < s <= 1 (smaller is cheaper to look at).
+        #[arg(short, long, default_value_t = 0.5)]
+        scale: f32,
+    },
+    /// The Windows UI Automation tree (through the Bridge app), as JSON.
+    Ui {
+        #[arg(long, default_value_t = 8)]
+        depth: u32,
+    },
+    /// Run a UIA pattern on an element: PATH is a tree path from `vm ui` (e.g. 0/3/1), ACTION e.g. invoke.
+    Invoke { path: String, action: String },
+    /// Dump guest RAM (ELF, no paging) from outside the guest into /var/lib/theos/vm/dumps. Needs root; guest-RAM sized.
+    Dump,
+    /// Passive packet capture on the VM's tap into /var/lib/theos/vm/dumps. Needs root.
+    Pcap {
+        #[arg(long, default_value_t = 60)]
+        secs: u64,
+    },
     /// Hash the shader caches (NVIDIA DXCache/GLCache, Steam shadercache) under a Windows root. Read-only.
     CacheHash {
         /// Root of the Windows volume (e.g. a read-only mount).
@@ -98,6 +119,11 @@ pub fn run(cmd: VmCmd) -> crate::cli::Out {
             let c = args::VmConfig::load(&config)?;
             Ok(json!({"ok": true, "released": preflight::unbind_all(&preflight::SysfsPci::real(), &start_bound(&c))?}))
         }
+        VmCmd::Shot { scale } => hands::shot(scale),
+        VmCmd::Ui { depth } => hands::ui(depth),
+        VmCmd::Invoke { path, action } => hands::invoke(&path, &action),
+        VmCmd::Dump => hands::dump(),
+        VmCmd::Pcap { secs } => hands::pcap(secs),
         VmCmd::BridgeInstaller { out, installer } => bridge_installer::run(&out, &installer),
         VmCmd::CacheHash { root } => preflight::cache_hash(&root),
         VmCmd::Args { config, smbios_dir } => {

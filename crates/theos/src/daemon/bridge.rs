@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
 use serde_json::Value;
+use theos_bridge_proto::{EyesReply, EyesReq, EyesRequest, EyesResp};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -608,9 +609,63 @@ async fn eyes(State(hub): State<Arc<Hub>>, up: WebSocketUpgrade) -> Response {
     up.on_upgrade(move |sock| eyes_session(hub, sock))
 }
 
+/// The host's end of `/eyes`: numbered requests out, replies matched back by id.
+pub struct EyesLink {
+    tx: mpsc::UnboundedSender<Message>,
+    pending: std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<EyesResp>>>,
+    next_id: std::sync::atomic::AtomicU64,
+    /// The guest app answers `busy` to a second request, so the host sends one at a time.
+    gate: tokio::sync::Mutex<()>,
+}
+
+/// Drops a request's pending slot however the request ends (reply, timeout, caller gone).
+struct Slot<'a>(&'a EyesLink, u64);
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
+}
+
+impl EyesLink {
+    pub fn new(tx: mpsc::UnboundedSender<Message>) -> Arc<Self> {
+        Arc::new(EyesLink { tx, pending: Default::default(), next_id: std::sync::atomic::AtomicU64::new(1), gate: tokio::sync::Mutex::new(()) })
+    }
+
+    /// Send `req` and wait for the reply with its id (the guest's own deadline is 30 s; the
+    /// caller's `timeout` should sit slightly above that).
+    pub async fn request(&self, req: EyesReq, timeout: Duration) -> Result<EyesResp> {
+        let _one = self.gate.lock().await;
+        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let _slot = Slot(self, id);
+        let frame = serde_json::to_string(&EyesRequest { id, req })?;
+        self.tx.send(Message::Text(frame.into())).map_err(|_| anyhow::anyhow!("Bridge not connected"))?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => anyhow::bail!("Bridge disconnected"),
+            Err(_) => anyhow::bail!("Bridge did not answer in {}s", timeout.as_secs()),
+        }
+    }
+
+    /// One text frame from the guest. A reply nobody waits for any more (late, duplicate, or an
+    /// id we never sent) is dropped.
+    pub fn on_frame(&self, text: &str) {
+        let Ok(reply) = serde_json::from_str::<EyesReply>(text) else { return };
+        if let Some(tx) = self.pending.lock().unwrap().remove(&reply.id) {
+            let _ = tx.send(reply.resp);
+        }
+    }
+
+    fn fail_all(&self) {
+        self.pending.lock().unwrap().clear(); // dropping the senders wakes the waiters
+    }
+}
+
 async fn eyes_session(hub: Arc<Hub>, mut sock: WebSocket) {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    *hub.eyes.lock().unwrap() = Some(tx.clone());
+    let link = EyesLink::new(tx.clone());
+    *hub.eyes.lock().unwrap() = Some(link.clone());
     loop {
         tokio::select! {
             out = rx.recv() => match out {
@@ -619,12 +674,15 @@ async fn eyes_session(hub: Arc<Hub>, mut sock: WebSocket) {
             },
             m = sock.recv() => match m {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Text(t))) => link.on_frame(t.as_str()),
+                // Pings (the app sends one every 20 s) are answered with a pong by axum itself.
                 Some(Ok(_)) => {}
             },
         }
     }
+    link.fail_all();
     let mut slot = hub.eyes.lock().unwrap();
-    if slot.as_ref().is_some_and(|t| t.same_channel(&tx)) {
+    if slot.as_ref().is_some_and(|l| Arc::ptr_eq(l, &link)) {
         *slot = None;
     }
 }
@@ -1031,5 +1089,125 @@ mod tests {
         std::fs::write(dir.path().join("bridge.key"), &key2).unwrap();
         assert!(raw(addr, &ws).await.starts_with("HTTP/1.1 401"), "old session dropped");
         assert!(raw(addr, &format!("GET /api/state HTTP/1.1\r\nHost: b\r\nAuthorization: Bearer {key2}\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 200"));
+    }
+
+    // ── /eyes ────────────────────────────────────────────────────────────────
+
+    fn link() -> (Arc<EyesLink>, mpsc::UnboundedReceiver<Message>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (EyesLink::new(tx), rx)
+    }
+
+    fn sent_id(m: Message) -> u64 {
+        let Message::Text(t) = m else { panic!("not text") };
+        serde_json::from_str::<EyesRequest>(t.as_str()).unwrap().id
+    }
+
+    fn reply(id: u64, resp: EyesResp) -> String {
+        serde_json::to_string(&EyesReply { id, resp }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn eyes_replies_are_matched_by_id_and_late_ones_dropped() {
+        let (l, mut rx) = link();
+        // A reply for an id never sent is ignored; the real one still resolves the request.
+        let l2 = l.clone();
+        let t = tokio::spawn(async move { l2.request(EyesReq::Cursor, Duration::from_secs(5)).await });
+        let id1 = sent_id(rx.recv().await.unwrap());
+        l.on_frame(&reply(id1 + 100, EyesResp::Cursor { x: 9, y: 9 }));
+        l.on_frame("not json at all");
+        assert!(!t.is_finished());
+        l.on_frame(&reply(id1, EyesResp::Cursor { x: 1, y: 2 }));
+        assert_eq!(t.await.unwrap().unwrap(), EyesResp::Cursor { x: 1, y: 2 });
+        // A request that times out frees its slot; its late reply must not answer the next request.
+        let e = l.request(EyesReq::Cursor, Duration::from_millis(30)).await.unwrap_err().to_string();
+        assert!(e.contains("did not answer"), "{e}");
+        let id2 = sent_id(rx.recv().await.unwrap());
+        assert!(l.pending.lock().unwrap().is_empty());
+        let l2 = l.clone();
+        let t = tokio::spawn(async move { l2.request(EyesReq::Cursor, Duration::from_secs(5)).await });
+        let id3 = sent_id(rx.recv().await.unwrap());
+        assert_ne!(id2, id3);
+        l.on_frame(&reply(id2, EyesResp::Err("stale".into()))); // late reply for the old id: dropped
+        l.on_frame(&reply(id3, EyesResp::Ok));
+        assert_eq!(t.await.unwrap().unwrap(), EyesResp::Ok);
+    }
+
+    #[tokio::test]
+    async fn eyes_sends_one_request_at_a_time() {
+        let (l, mut rx) = link();
+        let (a, b) = (l.clone(), l.clone());
+        let t1 = tokio::spawn(async move { a.request(EyesReq::Cursor, Duration::from_secs(5)).await });
+        let id1 = sent_id(rx.recv().await.unwrap());
+        let t2 = tokio::spawn(async move { b.request(EyesReq::Cursor, Duration::from_secs(5)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "second request waits for the first");
+        l.on_frame(&reply(id1, EyesResp::Ok));
+        t1.await.unwrap().unwrap();
+        let id2 = sent_id(rx.recv().await.unwrap());
+        l.on_frame(&reply(id2, EyesResp::Ok));
+        t2.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn eyes_disconnect_fails_waiters() {
+        let (l, mut rx) = link();
+        let l2 = l.clone();
+        let t = tokio::spawn(async move { l2.request(EyesReq::Cursor, Duration::from_secs(5)).await });
+        rx.recv().await.unwrap();
+        l.fail_all();
+        assert!(t.await.unwrap().unwrap_err().to_string().contains("disconnected"));
+    }
+
+    /// A minimal websocket client: handshake, then masked frames.
+    async fn ws_connect(addr: std::net::SocketAddr, key: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /eyes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"), "{}", String::from_utf8_lossy(&head));
+        s
+    }
+    async fn ws_send(s: &mut TcpStream, opcode: u8, payload: &[u8]) {
+        assert!(payload.len() < 126);
+        let mask = [1u8, 2, 3, 4];
+        let mut f = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+        f.extend(mask);
+        f.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        s.write_all(&f).await.unwrap();
+    }
+    async fn ws_recv(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let b0 = s.read_u8().await.unwrap();
+        let mut len = (s.read_u8().await.unwrap() & 0x7f) as usize;
+        if len == 126 { len = s.read_u16().await.unwrap() as usize; }
+        let mut p = vec![0; len];
+        s.read_exact(&mut p).await.unwrap();
+        (b0 & 0x0f, p)
+    }
+
+    #[tokio::test]
+    async fn eyes_websocket_round_trip_and_ping_is_answered() {
+        let (_d, hub) = hub();
+        let addr = serve_plain(hub.clone(), "k3y").await;
+        let mut ws = ws_connect(addr, "k3y").await;
+        let h = hub.clone();
+        let t = tokio::spawn(async move { h.eyes_request(EyesReq::Cursor, Duration::from_secs(5)).await });
+        let (op, p) = tokio::time::timeout(Duration::from_secs(5), ws_recv(&mut ws)).await.unwrap();
+        assert_eq!(op, 1);
+        let id = serde_json::from_slice::<EyesRequest>(&p).unwrap().id;
+        // The app's keepalive ping gets a pong with the same payload, even mid-request.
+        ws_send(&mut ws, 9, b"hi").await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), ws_recv(&mut ws)).await.unwrap(), (10, b"hi".to_vec()));
+        ws_send(&mut ws, 1, reply(id, EyesResp::Cursor { x: 3, y: 4 }).as_bytes()).await;
+        assert_eq!(t.await.unwrap().unwrap(), EyesResp::Cursor { x: 3, y: 4 });
+        // Closing the socket clears the link.
+        drop(ws);
+        for _ in 0..100 {
+            if hub.eyes.lock().unwrap().is_none() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(hub.eyes_request(EyesReq::Cursor, Duration::from_secs(1)).await.unwrap_err().to_string(), "Bridge not connected");
     }
 }
