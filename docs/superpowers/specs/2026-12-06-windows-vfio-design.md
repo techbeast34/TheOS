@@ -53,8 +53,8 @@ GPU and every monitor belong to Windows while the VM runs.
 
 ## Facts found (2026-12-06, read-only)
 
-- **IOMMU groups:** the 5070 (01:00.0 and .1) is group 12, alone. The NVMe controller
-  (02:00.0, Lexar NQ700) is group 13, alone. Each USB controller has its own group. No ACS
+- **IOMMU groups:** the 5070 (`<gpu-pci>` and its audio function) is its own group, alone. The NVMe controller
+  (<nvme-pci>, Lexar NQ700) is its own group, alone. Each USB controller has its own group. No ACS
   override is needed.
 - **TheOS root:** the USB "Mass Storage" drive (sda). The NVMe is free to hand over.
   `/mnt/win/TheOS-*` is unreachable from Linux while the VM runs.
@@ -87,7 +87,7 @@ GPU and every monitor belong to Windows while the VM runs.
 
 A NixOS specialisation `windows-vm` adds a boot menu entry. In that entry:
 
-- vfio-pci claims 01:00.0, 01:00.1 and 02:00.0 at boot (ids from `/etc/theos-local`), and
+- vfio-pci claims `<gpu-pci>`, `<gpu-audio-pci>` and `<nvme-pci>` at boot (ids from `/etc/theos-local`), and
   the nvidia modules don't load;
 - the host desktop (Hyprland) runs on the iGPU: headless when no monitor is on a motherboard
   port, and showing the cockpit when one is plugged in (hotplug);
@@ -135,12 +135,12 @@ TheOS means a reboot.** Hot switching can be tried later, behind the reset-bug t
 Goal: Windows keeps its own pairings and networks, so passkeys (phone-as-passkey over BLE),
 Bluetooth controllers and headsets work as on bare metal.
 
-- **Wi-Fi:** Realtek RTL8851BE, PCIe 08:00.0, IOMMU group 18 (alone apart from its bridge),
+- **Wi-Fi:** Realtek RTL8851BE, PCIe <wifi-pci>, IOMMU its own group (alone apart from its bridge),
   `reset_method` flr. It goes to vfio-pci at VM start, the same way as the NVMe. The host
-  doesn't use it (the host is on Ethernet `enp7s0`; `wlp8s0` is down). Windows gets the same
+  doesn't use it (the host is on Ethernet `<lan-if>`; `<wifi-if>` is down). Windows gets the same
   MAC and its saved networks.
 - **Bluetooth:** not part of the Wi-Fi PCI device. It is the combo card's USB half,
-  `0bda:b850`, on chipset USB port 1-8 (controller 0f:00.0). That controller also carries the
+  `<bt-vid:pid>`, on chipset USB port `<bt-port>` (controller <usb-ctrl-pci>). That controller also carries the
   keyboard, so the controller can't be passed whole.
   - The device is passed whole with QEMU `usb-host,hostbus=1,hostport=8` on the VM's xHCI. It
     doesn't go through the relay: interface 1 has isochronous (SCO voice) endpoints, and the
@@ -321,7 +321,7 @@ touching any online game.
     cockpit there too, for debugging. It follows hotplug: no monitor means headless.
 - **Windows' internet path: over the host, captured passively (owner, 12-06: "as long as it
   isn't detectable").**
-  - One `e1000e` NIC, its tap bridged onto the LAN (`br0` takes over `enp7s0` in
+  - One `e1000e` NIC, its tap bridged onto the LAN (`br0` takes over `<lan-if>` in
     `windows-vm`). Windows gets DHCP from the real router and sees the real gateway, with
     no QEMU user-net (10.0.2.x) tells.
   - Capture is passive (AF_PACKET on the tap) and never in the traffic path.

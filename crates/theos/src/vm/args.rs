@@ -13,7 +13,7 @@ pub const QMP_STOP_SOCK: &str = "/run/theos/vm/qmp-stop.sock";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PciDev {
-    /// Host PCI address, e.g. `01:00.0`.
+    /// Host PCI address, e.g. `0a:00.0`.
     pub addr: String,
     /// Subsystem ids to present (e.g. `0x1234`); only set on the VGA function.
     #[serde(default)]
@@ -199,17 +199,17 @@ mod tests {
     fn cfg(stealth: bool) -> VmConfig {
         VmConfig {
             gpu: vec![
-                PciDev { addr: "01:00.0".into(), sub_vendor: Some("0x1234".into()), sub_device: Some("0x5678".into()) },
-                PciDev { addr: "01:00.1".into(), sub_vendor: None, sub_device: None },
+                PciDev { addr: "0a:00.0".into(), sub_vendor: Some("0x1234".into()), sub_device: Some("0x5678".into()) },
+                PciDev { addr: "0a:00.1".into(), sub_vendor: None, sub_device: None },
             ],
-            nvme: "02:00.0".into(),
+            nvme: "0b:00.0".into(),
             mem_gib: 24,
             vcpus: (2..14).collect(),
             usb: vec![
                 RelayDev { name: "kbd".into(), sock: "/run/theos/vm/kbd.sock".into() },
                 RelayDev { name: "mouse".into(), sock: "/run/theos/vm/mouse.sock".into() },
             ],
-            wifi: Some("08:00.0".into()),
+            wifi: Some("0c:00.0".into()),
             bt_port: Some((1, "8".into())),
             nic_mac: "00:11:22:33:44:55".into(),
             tap: "tap-win".into(),
@@ -233,16 +233,16 @@ mod tests {
     #[test]
     fn gpu_subids_passed() {
         let s = argv(&cfg(true), None);
-        assert!(s.contains("vfio-pci,host=01:00.0,bus=rp1,addr=0.0,multifunction=on,x-pci-sub-vendor-id=0x1234,x-pci-sub-device-id=0x5678"), "{s}");
-        assert!(s.contains("vfio-pci,host=01:00.1,bus=rp1,addr=0.1"));
+        assert!(s.contains("vfio-pci,host=0a:00.0,bus=rp1,addr=0.0,multifunction=on,x-pci-sub-vendor-id=0x1234,x-pci-sub-device-id=0x5678"), "{s}");
+        assert!(s.contains("vfio-pci,host=0a:00.1,bus=rp1,addr=0.1"));
     }
 
     #[test]
     fn wifi_passthrough() {
-        assert!(argv(&cfg(true), None).contains("vfio-pci,host=08:00.0"));
+        assert!(argv(&cfg(true), None).contains("vfio-pci,host=0c:00.0"));
         let mut c = cfg(true);
         c.wifi = None;
-        assert!(!argv(&c, None).contains("08:00.0"));
+        assert!(!argv(&c, None).contains("0c:00.0"));
     }
 
     #[test]

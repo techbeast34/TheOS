@@ -29,9 +29,9 @@ TheOS. The cockpit and Claude's eyes and hands reach Windows through a Bridge ap
 
 - VM memory: 24 GiB as 1 GiB hugepages (`hugepagesz=1G hugepages=24` on the `windows-vm` entry
   only). VM CPU: 6 cores / 12 threads, pinned. The host keeps cores 0–1 and their SMT siblings.
-- The GPU (01:00.0, 01:00.1) is bound to vfio-pci at boot in `windows-vm`. The NVMe (02:00.0)
-  and the Wi-Fi card (08:00.0, RTL8851BE) are bound at VM start, **after** the read-only
-  preflight. Bluetooth (USB `0bda:b850`, port 1-8) is passed whole with QEMU `usb-host` by
+- The GPU (`<gpu-pci>`, `<gpu-audio-pci>`) is bound to vfio-pci at boot in `windows-vm`. The NVMe (<nvme-pci>)
+  and the Wi-Fi card (<wifi-pci>, RTL8851BE) are bound at VM start, **after** the read-only
+  preflight. Bluetooth (USB `<bt-vid:pid>`, port `<bt-port>`) is passed whole with QEMU `usb-host` by
   port, not through the relay; the host's Bluetooth is off in `windows-vm`. PCI addresses, ids, USB port paths
   and MACs live in `/etc/theos-local`, never in the public repo.
 - `-cpu host`; SMBIOS from `/sys/firmware/dmi/tables`; GPU `x-pci-sub-vendor-id` and
@@ -317,8 +317,8 @@ Behaviour:
 
 - [ ] **Step 1: Write the failing tests** (`args`):
   - `memory_is_24g_hugepages`: contains `memory-backend-file,id=mem,size=24G,mem-path=/dev/hugepages1G,share=off,prealloc=on`.
-  - `gpu_subids_passed`: `vfio-pci,host=01:00.0,…,x-pci-sub-vendor-id=…`.
-  - `wifi_passthrough`: `vfio-pci,host=08:00.0` when `wifi` is set.
+  - `gpu_subids_passed`: `vfio-pci,host=<gpu-pci>,…,x-pci-sub-vendor-id=…`.
+  - `wifi_passthrough`: `vfio-pci,host=<wifi-pci>` when `wifi` is set.
   - `bt_usb_host_by_port`: `usb-host,bus=xhci.0,hostbus=1,hostport=8` when `bt_port` is set,
     and no usbredir chardev for it.
   - `tpm_passthrough`: `tpm-passthrough,id=tpm0,path=/dev/tpm0` and `tpm-tis,tpmdev=tpm0`.
@@ -385,12 +385,12 @@ Behaviour:
 - `specialisation.windows-vm.configuration`:
   - kernel params `amd_iommu=on iommu=pt vfio-pci.ids=<gpu ids> default_hugepagesz=1G hugepagesz=1G hugepages=24`;
   - `boot.blacklistedKernelModules = ["nvidia" "nvidia_drm" "nvidia_modeset" "nvidia_uvm" "nouveau" "nova_core" "btusb"]`,
-    `hardware.bluetooth.enable = false`, and NetworkManager ignores `wlp8s0`;
+    `hardware.bluetooth.enable = false`, and NetworkManager ignores `<wifi-if>`;
   - Hyprland on amdgpu;
   - `theos-usbrelay@<name>` units: `Restart=always`, `--control /run/theos/usbrelay/<name>.ctl`,
     `StateDirectory=theos/usbrelay`, `KillMode=control-group`,
     `ExecStopPost=theos-usbrelay release --port <port>`;
-  - `br0` takes over `enp7s0` (the host keeps its LAN IP on `br0`), and the VM tap joins it;
+  - `br0` takes over `<lan-if>` (the host keeps its LAN IP on `br0`), and the VM tap joins it;
   - an nftables bridge-family rule allows the Bridge port only from the VM tap;
   - `theos-vm-windows.service`:
     - `ExecStartPre=theos vm preflight` and `theos vm bind`;

@@ -90,7 +90,7 @@ fn check(name: &str, ok: bool, detail: impl Into<String>) -> Check {
     Check { name: name.into(), ok, detail: detail.into() }
 }
 
-/// `01:00.0` -> `0000:01:00.0` (sysfs names always carry the domain).
+/// `0a:00.0` -> `0000:0a:00.0` (sysfs names always carry the domain).
 pub fn norm_pci(pci: &str) -> String {
     if pci.matches(':').count() == 1 {
         format!("0000:{pci}")
@@ -587,7 +587,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    const PCI: &str = "0000:01:00.0";
+    const PCI: &str = "0000:0a:00.0";
 
     /// Fake sysfs+dev tree for an NVMe controller with p1 (EFI, FAT), p3 (NTFS), p4 (not NTFS).
     fn fake_disk(root: &Path) -> Paths {
@@ -677,8 +677,8 @@ mod tests {
 
     #[test]
     fn short_pci_gets_domain() {
-        assert_eq!(norm_pci("01:00.0"), "0000:01:00.0");
-        assert_eq!(norm_pci("0000:01:00.0"), "0000:01:00.0");
+        assert_eq!(norm_pci("0a:00.0"), "0000:0a:00.0");
+        assert_eq!(norm_pci("0000:0a:00.0"), "0000:0a:00.0");
     }
 
     #[test]
@@ -880,7 +880,7 @@ mod tests {
         sysfs_dev(d.path(), "nvme");
         let ops = SysfsPci { root: d.path().to_path_buf() };
         // A static tempdir cannot rebind, so the final verification fails; every write must still have happened.
-        let e = bind_vfio_with(&ops, "01:00.0").unwrap_err().to_string();
+        let e = bind_vfio_with(&ops, "0a:00.0").unwrap_err().to_string();
         assert!(e.contains("vfio-pci"), "{e}");
         let rd = |p: &str| fs::read_to_string(d.path().join(p)).unwrap();
         assert_eq!(rd(&format!("bus/pci/devices/{PCI}/driver_override")), "vfio-pci");
@@ -952,24 +952,24 @@ mod tests {
 
     #[test]
     fn bind_all_binds_in_order() {
-        let f = Fake::new(&[("0000:01:00.0", "nvme"), ("0000:05:00.0", "iwlwifi")], &[]);
-        let r = bind_all(&f, &["0000:01:00.0".into(), "0000:05:00.0".into()]).unwrap();
+        let f = Fake::new(&[("0000:0a:00.0", "nvme"), ("0000:05:00.0", "iwlwifi")], &[]);
+        let r = bind_all(&f, &["0000:0a:00.0".into(), "0000:05:00.0".into()]).unwrap();
         assert_eq!(r.len(), 2);
-        assert_eq!(f.drv("0000:01:00.0").as_deref(), Some("vfio-pci"));
+        assert_eq!(f.drv("0000:0a:00.0").as_deref(), Some("vfio-pci"));
         assert_eq!(f.drv("0000:05:00.0").as_deref(), Some("vfio-pci"));
-        unbind_all(&f, &["0000:01:00.0".into(), "0000:05:00.0".into()]).unwrap();
-        assert_eq!(f.drv("0000:01:00.0").as_deref(), Some("nvme"));
+        unbind_all(&f, &["0000:0a:00.0".into(), "0000:05:00.0".into()]).unwrap();
+        assert_eq!(f.drv("0000:0a:00.0").as_deref(), Some("nvme"));
         assert_eq!(f.drv("0000:05:00.0").as_deref(), Some("iwlwifi"));
     }
 
     #[test]
     fn bind_rolls_back_on_failure() {
-        let f = Fake::new(&[("0000:01:00.0", "nvme"), ("0000:05:00.0", "iwlwifi")], &["0000:05:00.0"]);
-        let e = bind_all(&f, &["0000:01:00.0".into(), "0000:05:00.0".into()]).unwrap_err().to_string();
+        let f = Fake::new(&[("0000:0a:00.0", "nvme"), ("0000:05:00.0", "iwlwifi")], &["0000:05:00.0"]);
+        let e = bind_all(&f, &["0000:0a:00.0".into(), "0000:05:00.0".into()]).unwrap_err().to_string();
         assert!(e.contains("0000:05:00.0"), "{e}");
-        assert_eq!(f.drv("0000:01:00.0").as_deref(), Some("nvme"), "NVMe must return to nvme");
+        assert_eq!(f.drv("0000:0a:00.0").as_deref(), Some("nvme"), "NVMe must return to nvme");
         assert_eq!(f.drv("0000:05:00.0").as_deref(), Some("iwlwifi"), "failed device restored too");
-        assert_eq!(f.state.borrow()["0000:01:00.0"].1, None, "override cleared");
+        assert_eq!(f.state.borrow()["0000:0a:00.0"].1, None, "override cleared");
     }
 
     /// Real ntfsprogs on real NTFS images (made with mkntfs/ntfscp/ntfsfix in a tempdir; never a device).
