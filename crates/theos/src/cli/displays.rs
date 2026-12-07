@@ -16,7 +16,9 @@
 //! - `identify`: show each monitor's name on it in big letters for a few seconds.
 //! - `capture`: choose what a capture output (`theos.mirrors`) shows: a copy
 //!   of its source ("mirror") or the MEMORY page ("memory"). Capture outputs
-//!   are never part of the drag-and-drop layout, whichever they show.
+//!   are never part of the drag-and-drop layout, whichever they show. The
+//!   choice is saved under the output's `theos.mirrors` key, so for a key
+//!   naming a device (`desc:…`) it follows the device to any port.
 //! - `open`: (Super+P) the cockpit opens the panel; nothing to do here.
 //!
 //! The saved layout overrides the boot-time positions from `theos.outputs`
@@ -152,24 +154,31 @@ pub fn rule(m: &Mon, x: i64, y: i64) -> String {
 }
 
 fn current() -> Result<(Vec<Mon>, Vec<Value>)> {
-    let capture: Vec<String> = super::session::configured_mirrors().keys().cloned().collect();
-    Ok(parse_monitors(&hypr(&["monitors", "all"])?, &capture))
+    let all = hypr(&["monitors", "all"])?;
+    let capture: Vec<String> = super::session::capture_outputs(all.as_array().map(Vec::as_slice).unwrap_or_default()).into_keys().collect();
+    Ok(parse_monitors(&all, &capture))
 }
 
 /// What a capture output can show.
 pub const CAPTURE_CHOICES: [&str; 2] = ["mirror", "memory"];
 
-/// Record what capture output `output` shows. Only configured capture outputs.
+/// Record what capture output `output` shows, under its `theos.mirrors` key.
+/// Only connected capture outputs.
 fn set_capture(output: &str, show: &str) -> Result<()> {
-    if !super::session::configured_mirrors().contains_key(output) {
+    let caps = super::session::capture_outputs(&super::session::monitors_all());
+    let Some((key, _)) = caps.get(output) else {
         bail!("{output} isn't a capture output");
-    }
+    };
     if !CAPTURE_CHOICES.contains(&show) {
         bail!("a capture output can't show {show:?}");
     }
     let path = crate::paths::capture_file();
     let mut v: serde_json::Map<String, Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    v.insert(output.to_string(), json!(show));
+    // A choice saved by port would shadow nothing but confuse a reader.
+    if key != output {
+        v.remove(output);
+    }
+    v.insert(key.clone(), json!(show));
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -179,13 +188,16 @@ fn set_capture(output: &str, show: &str) -> Result<()> {
 
 /// Capture outputs as the panel shows them: what each shows and its source.
 fn capture_list(mirrors: &[Value]) -> Vec<Value> {
-    let cfg = super::session::configured_mirrors();
+    let caps = super::session::capture_outputs(&super::session::monitors_all());
     let shows = super::session::capture_shows();
     mirrors.iter().map(|m| {
         let name = m["name"].as_str().unwrap_or_default();
         let mut m = m.clone();
-        m["shows"] = json!(shows.get(name).map(String::as_str).unwrap_or("mirror"));
-        m["source"] = cfg.get(name).map(|c| c["source"].clone()).unwrap_or(Value::Null);
+        let cap = caps.get(name);
+        m["shows"] = json!(cap.map_or("mirror", |(k, _)| super::session::capture_show(&shows, k, name)));
+        m["source"] = cap.map(|(_, c)| c["source"].clone()).unwrap_or(Value::Null);
+        // Which `theos.mirrors` key made it a capture output (a port or `desc:…`).
+        m["configured_as"] = cap.map(|(k, _)| json!(k)).unwrap_or(Value::Null);
         m
     }).collect()
 }
