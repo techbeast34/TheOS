@@ -1,5 +1,5 @@
-//! `theos vm bridge-installer`: put the generic Desk Companion installer (from
-//! the Nix store) next to a `config.json` holding this host's Bridge address,
+//! `theos vm bridge-installer`: put the generic Desk Companion installer (built
+//! on demand by `theos-vm-prepare`, never by a system rebuild) next to a `config.json` holding this host's Bridge address,
 //! key and certificate fingerprint. The installer copies that file into
 //! `%ProgramData%\DeskCompanion`. The key never enters the Nix store (R17).
 
@@ -10,8 +10,9 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// The generic installer, as the Windows VM specialisation installs it.
-pub const INSTALLER_DEFAULT: &str = "/run/current-system/sw/share/desk-companion/DeskCompanionSetup.exe";
+/// The generic installer, where `sudo theos-vm-prepare` links it (a GC root). It is not part of
+/// any system closure, so a cross-toolchain failure can never block `theos gen switch`.
+pub const INSTALLER_DEFAULT: &str = "/var/lib/theos/vm/desk-companion/share/desk-companion/DeskCompanionSetup.exe";
 pub const INSTALLER_NAME: &str = "DeskCompanionSetup.exe";
 
 /// SHA-256 of the first certificate's DER in `pem`, as lowercase hex (no colons).
@@ -49,6 +50,7 @@ fn create_fresh(path: &Path, mode: u32) -> Result<std::fs::File> {
 
 /// The CLI: read the key and certificate theosd made, and br0's address. Needs root.
 pub fn run(out: &Path, installer: &Path) -> Result<Value> {
+    ensure!(installer.exists(), "{} is missing: build it with `sudo theos-vm-prepare` (or pass --installer)", installer.display());
     let dir = crate::paths::state_dir().join("vm");
     let key = std::fs::read_to_string(dir.join("bridge.key"))
         .with_context(|| format!("{}/bridge.key (run as root, with theosd's Bridge started once)", dir.display()))?;
@@ -68,18 +70,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let setup = tmp.path().join("store-setup.exe");
         std::fs::write(&setup, b"MZ fake installer").unwrap();
-        let ck = rcgen::generate_simple_self_signed(vec!["192.168.50.2".into()]).unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["192.0.2.10".into()]).unwrap();
         let want_fp: String = Sha256::digest(ck.cert.der()).iter().map(|b| format!("{b:02x}")).collect();
         let key = "ab".repeat(32);
         let out = tmp.path().join("bundle");
 
-        let v = write_bundle(&out, &setup, &key, ck.cert.pem().as_bytes(), "192.168.50.2".parse().unwrap(), 7443).unwrap();
+        let v = write_bundle(&out, &setup, &key, ck.cert.pem().as_bytes(), "192.0.2.10".parse().unwrap(), 7443).unwrap();
 
         assert_eq!(std::fs::read(out.join(INSTALLER_NAME)).unwrap(), b"MZ fake installer");
         let cfg_path = out.join("config.json");
         assert_eq!(std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
-        assert_eq!(cfg, serde_json::json!({"host": "192.168.50.2", "port": 7443, "key": key, "fingerprint": want_fp}));
+        assert_eq!(cfg, serde_json::json!({"host": "192.0.2.10", "port": 7443, "key": key, "fingerprint": want_fp}));
         // The JSON result never echoes the key.
         assert!(!v.to_string().contains(&key));
         assert_eq!(v["fingerprint"], want_fp);

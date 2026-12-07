@@ -7,6 +7,9 @@
 (OVMF.override {
   secureBoot = true;
   msVarsTemplate = true;
+  # The guest's TPM (passed through) needs the firmware's TPM 2.0 support:
+  # measured boot, and BitLocker/Windows 11 see it from the firmware on.
+  tpmSupport = true;
 }).overrideAttrs (old: {
   pname = "OVMF-stealth";
   postPatch = (old.postPatch or "") + lib.optionalString (vendor != null) ''
