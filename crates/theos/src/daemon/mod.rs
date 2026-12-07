@@ -44,9 +44,9 @@ pub struct Hub {
     pub last_relay_human_ms: AtomicU64,
     /// When the Bridge gate last warned (unix ms), to debounce.
     pub bridge_warn_ms: AtomicU64,
-    /// The Windows app's `/eyes` websocket, when connected (used by the screen-capture work).
     /// Replaces `brain::set_paused` (tests: a fake that records calls, never touching a cgroup).
     pause_backend: Mutex<Option<PauseBackend>>,
+    /// The Windows app's `/eyes` websocket, when connected (used by the screen-capture work).
     pub eyes: Mutex<Option<tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>>>,
     /// When a human marked themselves present (unix ms; 0 = not marked). See `presence`.
     pub present_since_ms: AtomicU64,

@@ -200,11 +200,15 @@ let
     table bridge theos_vm
     delete table bridge theos_vm
     table bridge theos_vm {
-      # Frames from the VM that are for the host itself (the host's address on
-      # ${bridge}): ARP and neighbour discovery so it can be found, and the
-      # Bridge port. Traffic the bridge forwards to the LAN is not in this hook.
+      # Frames for the host itself (the host's address on ${bridge}). The LAN NIC is a bridge
+      # port too, so first drop the Bridge port from every port but the tap. Frames from the
+      # VM are then limited to ARP and neighbour discovery and the Bridge port.
+      # Traffic the bridge forwards to the LAN is not in this hook.
       chain input {
         type filter hook input priority filter; policy accept;
+        # The bridge also carries the LAN (the NIC is a port): nobody but the VM may reach the Bridge port.
+        iifname != "${cfg.tap}" ip protocol tcp tcp dport ${toString bridgePort} drop
+        iifname != "${cfg.tap}" ip6 nexthdr tcp tcp dport ${toString bridgePort} drop
         iifname != "${cfg.tap}" accept
         ct state established,related accept
         ether type arp accept
@@ -323,8 +327,9 @@ in
         };
       };
 
-      # ── The Bridge port (theosd, Task 10): open on the bridge only; the nftables table below
-      # further limits it to the VM's tap.
+      # ── The Bridge port (theosd, Task 10): open in the host firewall for br0. br0 also carries
+      # the LAN, so reachability is limited to the VM by the bridge-family table (theos_vm),
+      # which drops tcp/7443 from every bridge port except the tap, before its accept rules.
       networking.firewall.interfaces.${bridge}.allowedTCPPorts = [ bridgePort ];
 
       # ── Hugepages the guest's RAM comes from.

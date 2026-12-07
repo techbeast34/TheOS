@@ -166,7 +166,9 @@ async fn session(hub: Arc<Hub>, mut sock: WebSocket, gated: bool) {
 /// `bridge::needs_hands` are then dropped unless a human is on the real devices.
 pub(super) fn handle_client(hub: &Hub, text: &str, gated: bool) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
-    if gated && super::bridge::needs_hands(&v, hub.paused.load(std::sync::atomic::Ordering::Relaxed)) && !super::bridge::gate(hub) {
+    // One read of the state decides both the gate and a toggle's direction.
+    let paused = hub.paused.load(std::sync::atomic::Ordering::Relaxed);
+    if gated && super::bridge::needs_hands(&v, paused) && !super::bridge::gate(hub) {
         return;
     }
     match v.get("type").and_then(|t| t.as_str()) {
@@ -176,7 +178,10 @@ pub(super) fn handle_client(hub: &Hub, text: &str, gated: bool) {
             let _ = hub.answer(id, a, "cockpit", None);
         }
         Some("pause") => {
-            let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("toggle");
+            let op = match v.get("op").and_then(|x| x.as_str()).unwrap_or("toggle") {
+                "toggle" => if paused { "resume" } else { "pause" },
+                op => op,
+            };
             if let Err(e) = hub.pause(op, None) {
                 hub.emit(crate::Event::new("sys.warn").title("pause failed").text(format!("{e:#}")));
             }

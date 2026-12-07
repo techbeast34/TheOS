@@ -3,9 +3,12 @@
 //! Claude while the GPU and monitors belong to Windows.
 //!
 //! * Bound to the host's `br0` IPv4 address (looked up at runtime), port 7443,
-//!   never `0.0.0.0`. The nftables rule from the VM module limits the port to
-//!   the VM's tap; the windows-vm firewall opens it on `br0` only.
-//! * Every request needs `Authorization: Bearer <key>` (`bridge.key`).
+//!   never `0.0.0.0`. br0 also carries the LAN, so the VM module's bridge-family
+//!   nftables table drops 7443 from every bridge port but the VM's tap, and the
+//!   windows-vm firewall opens it on `br0`.
+//! * Every request needs `Authorization: Bearer <key>` (`bridge.key`) or the
+//!   session cookie `/bridge` hands out after a header-authenticated load (browsers
+//!   can't set headers on WebSocket upgrades).
 //! * Guest malware can read that key, so the dangerous actions (terminal
 //!   keystrokes, answering asks, presence, resume) are also gated on the USB
 //!   relay having seen real keyboard or mouse input in the last 2 s
@@ -28,8 +31,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpListener, TcpStream};
@@ -68,10 +72,12 @@ pub fn gate(hub: &Hub) -> bool {
 }
 
 /// Which cockpit messages the Bridge may only send with human hands on the
-/// devices: answers, presence, and anything that un-pauses. Pausing never needs them.
+/// devices: answers, presence, night mode, display changes, and anything that un-pauses. Pausing never needs them.
 pub fn needs_hands(msg: &Value, paused: bool) -> bool {
     match msg.get("type").and_then(|t| t.as_str()) {
-        Some("answer" | "presence") => true,
+        Some("answer" | "presence" | "night") => true,
+        // Everything but looking at the layout changes the host's screens.
+        Some("displays") => msg.get("op").and_then(|o| o.as_str()) != Some("query"),
         Some("pause") => match msg.get("op").and_then(|o| o.as_str()).unwrap_or("toggle") {
             "pause" => false,
             "resume" => true,
@@ -101,9 +107,7 @@ pub fn load_or_create_key(dir: &Path) -> std::io::Result<String> {
         }
     }
     std::fs::create_dir_all(dir)?;
-    let mut raw = [0u8; 32];
-    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw)?;
-    let key: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let key = random_hex()?;
     write_private(&path, key.as_bytes())?;
     Ok(key)
 }
@@ -132,14 +136,116 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-async fn auth(State(key): State<Arc<str>>, req: Request, next: Next) -> Response {
-    let ok = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|t| ct_eq(t.as_bytes(), key.as_bytes()));
-    if !ok {
-        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized").into_response();
+/// How long a Bridge session cookie lives.
+const SESSION_MS: u64 = 12 * 3600 * 1000;
+const COOKIE: &str = "theos_bridge";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AuthKind {
+    Bearer,
+    Cookie,
+}
+
+/// The key and the session ids it has handed out. Never logged.
+pub struct Auth {
+    key: Mutex<String>,
+    /// Where the key lives; re-read when its mtime changes, which also drops every session.
+    key_file: Option<(std::path::PathBuf, Mutex<Option<std::time::SystemTime>>)>,
+    sessions: Mutex<HashMap<String, u64>>,
+    ttl_ms: u64,
+    terms: AtomicUsize,
+}
+
+impl Auth {
+    pub fn new(key: String, key_file: Option<std::path::PathBuf>, ttl_ms: u64) -> Arc<Auth> {
+        let key_file = key_file.map(|p| { let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok(); (p, Mutex::new(m)) });
+        Arc::new(Auth { key: Mutex::new(key), key_file, sessions: Mutex::new(HashMap::new()), ttl_ms, terms: AtomicUsize::new(0) })
     }
+
+    /// Pick up a changed key file: new key, no old sessions.
+    fn refresh(&self) {
+        let Some((path, seen)) = &self.key_file else { return };
+        let m = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let mut seen = seen.lock().unwrap();
+        if *seen == m {
+            return;
+        }
+        *seen = m;
+        if let Ok(k) = std::fs::read_to_string(path) {
+            let k = k.trim().to_string();
+            if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                *self.key.lock().unwrap() = k;
+            }
+        }
+        self.sessions.lock().unwrap().clear();
+    }
+
+    fn check_key(&self, token: &str) -> bool {
+        ct_eq(token.as_bytes(), self.key.lock().unwrap().as_bytes())
+    }
+
+    fn new_session(&self) -> std::io::Result<String> {
+        let id = random_hex()?;
+        let now = super::humaninput::now_ms();
+        let mut s = self.sessions.lock().unwrap();
+        s.retain(|_, t| now.saturating_sub(*t) < self.ttl_ms);
+        s.insert(id.clone(), now);
+        Ok(id)
+    }
+
+    fn check_session(&self, token: &str) -> bool {
+        let now = super::humaninput::now_ms();
+        // Constant-time over every live session: no early exit on a match.
+        let mut ok = false;
+        for (id, t) in self.sessions.lock().unwrap().iter() {
+            ok |= ct_eq(token.as_bytes(), id.as_bytes()) && now.saturating_sub(*t) < self.ttl_ms;
+        }
+        ok
+    }
+}
+
+fn random_hex() -> std::io::Result<String> {
+    let mut raw = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw)?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn cookie_value(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().strip_prefix(&format!("{COOKIE}=")).map(String::from))
+}
+
+async fn auth(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+    auth.refresh();
+    let bearer = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| auth.check_key(t));
+    let kind = if bearer {
+        Some(AuthKind::Bearer)
+    } else if cookie_value(req.headers()).is_some_and(|c| auth.check_session(&c)) {
+        Some(AuthKind::Cookie)
+    } else {
+        None
+    };
+    let Some(kind) = kind else {
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "unauthorized").into_response();
+    };
+    req.extensions_mut().insert(kind);
     next.run(req).await
+}
+
+/// The cockpit-plus-terminal page. A header-authenticated load also starts a session cookie.
+async fn bridge_page(Extension(auth): Extension<Arc<Auth>>, Extension(kind): Extension<AuthKind>) -> Response {
+    let mut resp = http::asset("bridge.html");
+    if kind == AuthKind::Bearer {
+        if let Ok(id) = auth.new_session() {
+            let c = format!("{COOKIE}={id}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={}", auth.ttl_ms / 1000);
+            if let Ok(v) = header::HeaderValue::from_str(&c) {
+                resp.headers_mut().append(header::SET_COOKIE, v);
+            }
+        }
+    }
+    resp
 }
 
 // ── Listening ───────────────────────────────────────────────────────────────
@@ -231,13 +337,17 @@ impl axum::serve::Listener for TlsListener {
 /// The Bridge's routes: the cockpit's own (gated), the terminal page, `/term`
 /// and `/eyes`, all behind the key check.
 pub fn app(hub: Arc<Hub>, key: String) -> Router {
-    let key: Arc<str> = key.into();
+    app_with(hub, Auth::new(key, None, SESSION_MS))
+}
+
+pub fn app_with(hub: Arc<Hub>, auth_state: Arc<Auth>) -> Router {
     http::routes()
-        .route("/bridge", get(|| async { http::asset("bridge.html") }))
+        .route("/bridge", get(bridge_page))
         .route("/term", get(term))
         .route("/eyes", get(eyes))
         .layer(Extension(Gated(true)))
-        .layer(axum::middleware::from_fn_with_state(key, auth))
+        .layer(Extension(auth_state.clone()))
+        .layer(axum::middleware::from_fn_with_state(auth_state, auth))
         .with_state(hub)
 }
 
@@ -251,9 +361,19 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
         std::net::IpAddr::V4(ip) => ip,
         std::net::IpAddr::V6(_) => anyhow::bail!("bridge bound a non-IPv4 address"),
     };
-    let tls = load_or_create_tls(&dir, ip)?;
+    // A broken certificate must be visible, and fixable without restarting theosd.
+    let tls = loop {
+        match load_or_create_tls(&dir, ip) {
+            Ok(t) => break t,
+            Err(e) => {
+                hub.emit(Event::new("sys.warn").title("Bridge TLS setup failed").text(format!("{e:#}; retrying in 30 s")));
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
+    };
     hub.emit(Event::new("sys.info").title("Bridge listening").text(format!("https://{addr}")));
-    axum::serve(TlsListener::new(tcp, tls), app(hub, key)).await?;
+    let auth = Auth::new(key, Some(dir.join("bridge.key")), SESSION_MS);
+    axum::serve(TlsListener::new(tcp, tls), app_with(hub, auth)).await?;
     Ok(())
 }
 
@@ -272,11 +392,15 @@ pub struct User {
 /// before the fork so the child only makes async-signal-safe calls.
 pub fn claude_user() -> Option<User> {
     let name = std::ffi::CString::new("claude").ok()?;
-    let pw = unsafe { libc::getpwnam(name.as_ptr()) };
-    if pw.is_null() {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe { libc::getpwnam_r(name.as_ptr(), &mut pw, buf.as_mut_ptr() as *mut _, buf.len(), &mut result) };
+    if rc != 0 || result.is_null() {
         return None;
     }
-    let (uid, gid, home) = unsafe { ((*pw).pw_uid, (*pw).pw_gid, std::ffi::CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()) };
+    let (uid, gid) = (pw.pw_uid, pw.pw_gid);
+    let home = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }.to_string_lossy().into_owned();
     let mut n: libc::c_int = 64;
     let mut groups = vec![0 as libc::gid_t; n as usize];
     if unsafe { libc::getgrouplist(name.as_ptr(), gid, groups.as_mut_ptr(), &mut n) } < 0 {
@@ -297,15 +421,28 @@ impl Pty {
     /// Fork/exec `argv` with a new pty as its controlling terminal (80x24 to start),
     /// dropping to `user` first when given.
     pub fn spawn(argv: &[&str], user: Option<&User>) -> std::io::Result<Pty> {
-        let (mut m, mut s) = (-1, -1);
-        let ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        if unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) } != 0 {
+        // Every fd is close-on-exec from the moment it exists (no openpty: its slave isn't),
+        // so a concurrent spawn elsewhere can never inherit a pty.
+        let m = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if m < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let (master, slave) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
+        let master = unsafe { OwnedFd::from_raw_fd(m) };
+        if unsafe { libc::grantpt(m) } != 0 || unsafe { libc::unlockpt(m) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut name = [0 as libc::c_char; 128];
+        if unsafe { libc::ptsname_r(m, name.as_mut_ptr(), name.len()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let s = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if s < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let slave = unsafe { OwnedFd::from_raw_fd(s) };
+        let ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
         unsafe {
-            libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::ioctl(m, libc::TIOCSWINSZ as _, &ws);
             libc::fcntl(m, libc::F_SETFL, libc::fcntl(m, libc::F_GETFL) | libc::O_NONBLOCK);
         }
         let mut cmd = std::process::Command::new(argv[0]);
@@ -319,8 +456,9 @@ impl Pty {
         }
         unsafe {
             cmd.pre_exec(move || {
-                libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 if let Some((uid, gid, groups)) = &drop_to {
                     if libc::setgroups(groups.len(), groups.as_ptr()) != 0 || libc::setgid(*gid) != 0 || libc::setuid(*uid) != 0 {
                         return Err(std::io::Error::last_os_error());
@@ -411,8 +549,26 @@ fn spawn_claude_terminal() -> Result<Pty> {
     Ok(Pty::spawn(&["sh", "-c", &script], user.as_ref())?)
 }
 
-async fn term(State(hub): State<Arc<Hub>>, up: WebSocketUpgrade) -> Response {
-    up.on_upgrade(move |sock| term_session(hub, sock))
+/// At most this many terminals at once.
+const MAX_TERMS: usize = 2;
+
+struct TermSlot(Arc<Auth>);
+impl Drop for TermSlot {
+    fn drop(&mut self) {
+        self.0.terms.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn term(State(hub): State<Arc<Hub>>, Extension(auth): Extension<Arc<Auth>>, up: WebSocketUpgrade) -> Response {
+    if auth.terms.fetch_add(1, Ordering::Relaxed) >= MAX_TERMS {
+        auth.terms.fetch_sub(1, Ordering::Relaxed);
+        return (StatusCode::TOO_MANY_REQUESTS, "too many terminals").into_response();
+    }
+    let slot = TermSlot(auth);
+    up.on_upgrade(move |sock| async move {
+        let _slot = slot;
+        term_session(hub, sock).await
+    })
 }
 
 async fn term_session(hub: Arc<Hub>, mut sock: WebSocket) {
@@ -596,6 +752,51 @@ mod tests {
         assert!(!needs_hands(&v(r#"{"type":"pause","op":"pause"}"#), false));
         assert!(!needs_hands(&v(r#"{"type":"pause","op":"pause"}"#), true));
         assert!(!needs_hands(&v(r#"{"type":"pause","op":"toggle"}"#), false));
+        // Night mode and display changes (the host's screens); only looking is free.
+        assert!(needs_hands(&v(r#"{"type":"night"}"#), false));
+        for op in ["apply", "keep", "revert", "identify", "capture", "", "bogus"] {
+            assert!(needs_hands(&v(&format!(r#"{{"type":"displays","op":"{op}"}}"#)), false), "{op}");
+        }
+        assert!(needs_hands(&v(r#"{"type":"displays"}"#), false));
+        assert!(!needs_hands(&v(r#"{"type":"displays","op":"query"}"#), false));
+    }
+
+    #[test]
+    fn night_and_displays_are_gated_on_the_bridge() {
+        use crate::daemon::http::handle_client;
+        let (_d, hub) = hub();
+        let kinds = ["human.night".to_string(), "human.displays".to_string()];
+        handle_client(&hub, r#"{"type":"night"}"#, true);
+        handle_client(&hub, r#"{"type":"displays","op":"apply","layout":{}}"#, true);
+        assert!(hub.history(10, &kinds).is_empty(), "dropped without hands");
+        assert_eq!(warns(&hub), 1);
+        handle_client(&hub, r#"{"type":"displays","op":"query"}"#, true);
+        assert_eq!(hub.history(10, &kinds).len(), 1, "query is free");
+        note_human(&hub, "usbrelay:mouse");
+        handle_client(&hub, r#"{"type":"night"}"#, true);
+        handle_client(&hub, r#"{"type":"displays","op":"apply","layout":{}}"#, true);
+        assert_eq!(hub.history(10, &kinds).len(), 3);
+        // The local cockpit is untouched.
+        let (_d2, local) = self::hub();
+        handle_client(&local, r#"{"type":"night"}"#, false);
+        assert_eq!(local.history(10, &kinds).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn toggle_is_resolved_once_to_pause_or_resume() {
+        use crate::daemon::http::handle_client;
+        let (_d, hub) = hub();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let c2 = calls.clone();
+        hub.set_pause_backend(Box::new(move |op| { c2.lock().unwrap().push(op.to_string()); Ok(true) }));
+        handle_client(&hub, r#"{"type":"pause","op":"toggle"}"#, true);
+        assert_eq!(*calls.lock().unwrap(), vec!["pause"], "toggle while running is a pause, ungated");
+        hub.paused.store(true, Ordering::Relaxed);
+        handle_client(&hub, r#"{"type":"pause"}"#, true);
+        assert_eq!(*calls.lock().unwrap(), vec!["pause"], "toggle while paused is a resume, gated");
+        note_human(&hub, "usbrelay:kbd");
+        handle_client(&hub, r#"{"type":"pause"}"#, true);
+        assert_eq!(*calls.lock().unwrap(), vec!["pause", "resume"]);
     }
 
     #[tokio::test]
@@ -667,8 +868,10 @@ mod tests {
 
     #[tokio::test]
     async fn pty_resize_sets_the_window_size() {
-        let pty = Pty::spawn(&["sh", "-c", "sleep 0.5; stty size; sleep 2"], None).unwrap();
+        // The child waits for a line, so the resize always lands before it looks.
+        let pty = Pty::spawn(&["sh", "-c", "read _; stty size; read _"], None).unwrap();
         pty.resize(100, 30).unwrap();
+        pty.write_all(b"\n").await.unwrap();
         assert!(read_until(&pty, "30 100").await.contains("30 100"));
     }
 
@@ -746,5 +949,87 @@ mod tests {
         let mut out = String::new();
         let _ = s.read_to_string(&mut out).await;
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    }
+
+    /// Raw request; returns the head of the response (until the first blank line).
+    async fn raw(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await.expect("response").unwrap() == 0 { break; }
+            head.push(b[0]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    fn ws_upgrade(path: &str, extra: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: bridge\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n")
+    }
+
+    fn set_cookie(head: &str) -> Option<String> {
+        head.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .map(|l| l.split_once(':').unwrap().1.trim().to_string())
+    }
+
+    #[tokio::test]
+    async fn session_cookie_is_issued_only_after_header_auth_and_opens_the_websocket() {
+        let (_d, hub) = hub();
+        let addr = serve_plain(hub, "k3y").await;
+        // No credentials: no cookie, and a websocket upgrade is refused.
+        let r = raw(addr, "GET /bridge HTTP/1.1\r\nHost: b\r\nConnection: close\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 401") && set_cookie(&r).is_none(), "{r}");
+        assert!(raw(addr, &ws_upgrade("/ws", "")).await.starts_with("HTTP/1.1 401"));
+        assert!(raw(addr, &ws_upgrade("/ws", "Cookie: theos_bridge=guess\r\n")).await.starts_with("HTTP/1.1 401"));
+        // Header-authenticated /bridge issues the cookie.
+        let r = raw(addr, "GET /bridge HTTP/1.1\r\nHost: b\r\nAuthorization: Bearer k3y\r\nConnection: close\r\n\r\n").await;
+        let c = set_cookie(&r).expect("cookie issued");
+        for flag in ["Secure", "HttpOnly", "SameSite=Strict", "Path=/"] {
+            assert!(c.contains(flag), "{c}");
+        }
+        let (name, value) = c.split(';').next().unwrap().split_once('=').unwrap();
+        assert_eq!(name, "theos_bridge");
+        assert_eq!(value.len(), 64);
+        // The cookie alone opens the upgrade (101) and the API, and is not re-issued.
+        let cookie = format!("Cookie: theos_bridge={value}\r\n");
+        assert!(raw(addr, &ws_upgrade("/ws", &cookie)).await.starts_with("HTTP/1.1 101"));
+        let r = raw(addr, &format!("GET /bridge HTTP/1.1\r\nHost: b\r\n{cookie}Connection: close\r\n\r\n")).await;
+        assert!(r.starts_with("HTTP/1.1 200") && set_cookie(&r).is_none(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn expired_session_cookie_is_refused() {
+        let (_d, hub) = hub();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(l, app_with(hub, Auth::new("k3y".into(), None, 150))).await; });
+        let r = raw(addr, "GET /bridge HTTP/1.1\r\nHost: b\r\nAuthorization: Bearer k3y\r\nConnection: close\r\n\r\n").await;
+        let c = set_cookie(&r).unwrap();
+        let value = c.split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+        let ws = ws_upgrade("/ws", &format!("Cookie: theos_bridge={value}\r\n"));
+        assert!(raw(addr, &ws).await.starts_with("HTTP/1.1 101"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(raw(addr, &ws).await.starts_with("HTTP/1.1 401"), "expired");
+    }
+
+    #[tokio::test]
+    async fn changing_the_key_file_drops_every_session() {
+        let (_d, hub) = hub();
+        let dir = tempfile::tempdir().unwrap();
+        let key1 = load_or_create_key(dir.path()).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let auth = Auth::new(key1.clone(), Some(dir.path().join("bridge.key")), SESSION_MS);
+        tokio::spawn(async move { let _ = axum::serve(l, app_with(hub, auth)).await; });
+        let r = raw(addr, &format!("GET /bridge HTTP/1.1\r\nHost: b\r\nAuthorization: Bearer {key1}\r\nConnection: close\r\n\r\n")).await;
+        let value = set_cookie(&r).unwrap().split(';').next().unwrap().split_once('=').unwrap().1.to_string();
+        let ws = ws_upgrade("/ws", &format!("Cookie: theos_bridge={value}\r\n"));
+        assert!(raw(addr, &ws).await.starts_with("HTTP/1.1 101"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let key2 = "ab".repeat(32);
+        std::fs::write(dir.path().join("bridge.key"), &key2).unwrap();
+        assert!(raw(addr, &ws).await.starts_with("HTTP/1.1 401"), "old session dropped");
+        assert!(raw(addr, &format!("GET /api/state HTTP/1.1\r\nHost: b\r\nAuthorization: Bearer {key2}\r\nConnection: close\r\n\r\n")).await.starts_with("HTTP/1.1 200"));
     }
 }
