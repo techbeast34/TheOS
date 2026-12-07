@@ -29,6 +29,8 @@
       } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
         installer-iso = self.nixosConfigurations.installer.config.system.build.isoImage;
         vm = self.nixosConfigurations.vm.config.system.build.vm;
+        # The Windows VM's Bridge app ("Desk Companion"), as a generic installer.
+        bridge-win = pkgs.callPackage ./nix/pkgs/bridge-win.nix { };
       } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-linux") {
         installer-iso = self.nixosConfigurations.installer-aarch64.config.system.build.isoImage;
         vm = self.nixosConfigurations.vm-aarch64.config.system.build.vm;

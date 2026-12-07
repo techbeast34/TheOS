@@ -1,6 +1,7 @@
 //! `theos vm`: run the owner's real Windows install as a VM.
 
 pub mod acpi;
+pub mod bridge_installer;
 pub mod args;
 pub mod preflight;
 
@@ -45,6 +46,16 @@ pub enum VmCmd {
         #[arg(long, default_value = CONFIG_PATH)]
         config: PathBuf,
     },
+    /// Write the Windows Bridge installer and its config.json (host, port, key, cert fingerprint)
+    /// into DIR, for the owner to run inside the VM. config.json holds the key: mode 0600. Needs root.
+    BridgeInstaller {
+        /// Where to write DeskCompanionSetup.exe and config.json (created if missing).
+        #[arg(long)]
+        out: PathBuf,
+        /// The generic installer (built by `nix build .#bridge-win`).
+        #[arg(long, default_value = bridge_installer::INSTALLER_DEFAULT)]
+        installer: PathBuf,
+    },
     /// Hash the shader caches (NVIDIA DXCache/GLCache, Steam shadercache) under a Windows root. Read-only.
     CacheHash {
         /// Root of the Windows volume (e.g. a read-only mount).
@@ -87,6 +98,7 @@ pub fn run(cmd: VmCmd) -> crate::cli::Out {
             let c = args::VmConfig::load(&config)?;
             Ok(json!({"ok": true, "released": preflight::unbind_all(&preflight::SysfsPci::real(), &start_bound(&c))?}))
         }
+        VmCmd::BridgeInstaller { out, installer } => bridge_installer::run(&out, &installer),
         VmCmd::CacheHash { root } => preflight::cache_hash(&root),
         VmCmd::Args { config, smbios_dir } => {
             let c = args::VmConfig::load(&config)?;

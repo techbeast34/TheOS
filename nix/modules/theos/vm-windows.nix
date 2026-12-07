@@ -23,6 +23,7 @@ let
 
   ovmf = pkgs.callPackage ../../pkgs/ovmf-stealth.nix { vendor = cfg.firmwareVendor; };
   qemu = pkgs.qemu_kvm;
+  bridgeInstaller = pkgs.callPackage ../../pkgs/bridge-win.nix { };
 
   usbList = lib.mapAttrsToList (name: port: { inherit name port; }) cfg.usb;
 
@@ -349,7 +350,9 @@ in
       system.systemBuilderCommands = ''
         ln -s ${configCheck} $out/vm-windows-config-check
       '';
-      environment.systemPackages = [ qemu ];
+      # The generic Bridge installer, for `theos vm bridge-installer` (default path).
+      environment.systemPackages = [ qemu bridgeInstaller ];
+      environment.pathsToLink = [ "/share/desk-companion" ];
 
       systemd.services = lib.listToAttrs (map relayUnit usbList) // {
         theosd.serviceConfig.RuntimeDirectoryPreserve = "yes";
