@@ -104,5 +104,6 @@
   "statusLine": {
     "type": "command",
     "command": "theos statusline"
-  }
+  },
+  "remoteControlAtStartup": true
 }

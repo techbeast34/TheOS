@@ -44,6 +44,22 @@ in
       };
     };
 
+    # Starts Claude at login, not from Hyprland's exec-once: Hyprland holds
+    # exec-once until a monitor appears, so on a headless boot (e.g. the
+    # windows-vm one) nothing started Claude until someone plugged one in
+    # (2026-12-06). `theos session` still calls the same locked start, so
+    # exactly one Claude runs either way.
+    systemd.user.services.theos-claude = {
+      description = "TheOS: start Claude (the armed resume, else the brain)";
+      unitConfig.ConditionUser = "claude";
+      wantedBy = [ "default.target" ];
+      restartIfChanged = false;
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "/run/current-system/sw/bin/theos session --claude";
+      };
+    };
+
     systemd.user.services.theos-brain = {
       # Never restart this on `nixos-rebuild switch`: Claude runs *inside*
       # it, usually while running that very switch. On 2026-12-01 a switch

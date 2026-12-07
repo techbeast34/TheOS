@@ -432,7 +432,7 @@ in
       users.groups.theos-vm = { };
       users.users.claude.extraGroups = [ "theos-vm" ];
 
-      environment.etc."theos/vm-windows.json".source = vmConfigJson;
+      environment.etc."theos-vm/vm-windows.json".source = vmConfigJson;
       system.systemBuilderCommands = ''
         ln -s ${configCheck} $out/vm-windows-config-check
       '';

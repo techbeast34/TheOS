@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use theos_bridge_proto::{EyesReq, EyesResp};
 
-/// The relays' names in `/etc/theos/vm-windows.json` `usb[].name`.
+/// The relays' names in `/etc/theos-vm/vm-windows.json` `usb[].name`.
 pub const KEYBOARD: &str = "keyboard";
 pub const MOUSE: &str = "mouse";
 

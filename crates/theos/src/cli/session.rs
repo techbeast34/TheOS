@@ -415,6 +415,57 @@ pub fn restart() -> Out {
     Ok(json!({"ok": true, "old_sessions": old, "stopped": stopped}))
 }
 
+/// `systemctl --user is-active` for one unit: "active", "activating", "inactive"…
+fn unit_state(unit: &str) -> String {
+    Command::new("systemctl").args(["--user", "is-active", unit]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// True for a unit that is running or on its way there.
+fn unit_running(state: &str) -> bool {
+    matches!(state, "active" | "activating" | "reloading")
+}
+
+/// Which Claude to start, if any: `None` while either one is running or
+/// starting, else the armed resume prompt or the resident brain.
+fn claude_to_start(brain: &str, resume: &str, armed: bool) -> Option<&'static str> {
+    if unit_running(brain) || unit_running(resume) {
+        None
+    } else if armed {
+        Some("theos-resume-prompt.service")
+    } else {
+        Some("theos-brain.service")
+    }
+}
+
+/// Start the one Claude for this boot: the prompt armed by `theos resume-arm`
+/// (one boot only — its script consumes the arm file the moment it runs) or
+/// the resident brain. Never both, and never a second one beside a Claude
+/// that is already running or starting. Run at login by
+/// theos-claude.service, so Claude starts on a headless boot too (Hyprland
+/// holds its exec-once, and so `theos session`, until a monitor appears),
+/// and again by `theos session`; a lock keeps the two from racing.
+/// Returns whether the resume prompt is the live Claude.
+pub fn start_claude() -> bool {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(format!("{dir}/theos-claude-start.lock"));
+    // Held until return; `systemctl start` blocks until the forking unit is up.
+    let _lock = lock.inspect(|f| unsafe {
+        libc::flock(f.as_raw_fd(), libc::LOCK_EX);
+    });
+    let (brain, resume) = (unit_state("theos-brain.service"), unit_state("theos-resume-prompt.service"));
+    let armed = crate::paths::resume_arm_file().exists();
+    match claude_to_start(&brain, &resume, armed) {
+        Some(unit) => {
+            let _ = super::run_cmd("systemctl", &["--user", "start", unit]);
+            unit == "theos-resume-prompt.service"
+        }
+        None => unit_running(&resume),
+    }
+}
+
 pub fn run(plan_only: bool) -> Out {
     if plan_only {
         let outs = outputs_left_to_right()?;
@@ -428,19 +479,9 @@ pub fn run(plan_only: bool) -> Out {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    // Never start both: a session armed with `theos resume-arm` (one boot
-    // only — the script consumes the arm file the moment it runs) replaces
-    // the resident brain for that one boot, rather than adding a second
-    // Claude alongside it.
-    // The resume prompt may also already be running — e.g. the compositor
-    // crashed and restarted mid-boot, re-running this exec-once while the
-    // resumed Claude lives on under systemd. Attach to it; don't add a brain.
-    let resuming = super::run_cmd("systemctl", &["--user", "is-active", "--quiet", "theos-resume-prompt.service"]).is_ok();
-    let armed = resuming || crate::paths::resume_arm_file().exists();
-    if !resuming {
-        let service = if armed { "theos-resume-prompt.service" } else { "theos-brain.service" };
-        let _ = super::run_cmd("systemctl", &["--user", "start", service]);
-    }
+    // Usually already started at login by theos-claude.service; this covers
+    // a session started without it (and is a no-op when Claude is running).
+    let armed = start_claude();
     let mut s = Session { main: if armed { RESUME_TERMINAL } else { BRAIN_TERMINAL }, terminal: None, cockpits: vec![], ghosts: vec![] };
     s.apply()?;
     std::thread::spawn(super::night::listen);
@@ -477,6 +518,19 @@ pub fn run(plan_only: bool) -> Out {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn starts_exactly_one_claude() {
+        assert_eq!(claude_to_start("inactive", "inactive", false), Some("theos-brain.service"));
+        assert_eq!(claude_to_start("inactive", "inactive", true), Some("theos-resume-prompt.service"));
+        assert_eq!(claude_to_start("failed", "inactive", false), Some("theos-brain.service"));
+        // Already running or starting: never a second one, armed or not.
+        for (b, r) in [("active", "inactive"), ("activating", "inactive"), ("inactive", "active"), ("inactive", "activating")] {
+            assert_eq!(claude_to_start(b, r, true), None, "{b}/{r}");
+            assert_eq!(claude_to_start(b, r, false), None, "{b}/{r}");
+        }
+    }
+
     use super::*;
 
     fn names(n: usize) -> Vec<String> {

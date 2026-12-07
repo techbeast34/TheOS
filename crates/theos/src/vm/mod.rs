@@ -10,7 +10,7 @@ use clap::Subcommand;
 use serde_json::json;
 use std::path::PathBuf;
 
-pub const CONFIG_PATH: &str = "/etc/theos/vm-windows.json";
+pub const CONFIG_PATH: &str = "/etc/theos-vm/vm-windows.json";
 const SMBIOS_DIR: &str = "/run/theos/vm/smbios";
 const SMBIOS_PATH: &str = "/sys/firmware/dmi/tables/DMI";
 const FACP_PATH: &str = "/sys/firmware/acpi/tables/FACP";

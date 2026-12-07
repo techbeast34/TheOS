@@ -8,6 +8,33 @@
 # folder's trust persists. It also keeps the brain's --continue history
 # apart from sessions started elsewhere (e.g. in /etc/theos).
 mkdir -p "$HOME/brain" "$HOME/notes"
+
+# Started by systemd at login (theos-claude.service), possibly before the
+# desktop: wait for Hyprland, which runs headless when no monitor is plugged
+# in, and take its environment, which `theos screen/win/input` need. Then
+# wait for DNS: Remote Control (remoteControlAtStartup in the managed
+# settings) stays off for the whole session if it can't reach claude.ai at
+# startup. Neither wait blocks Claude for long if something is broken.
+claude_env() {
+  r=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+    for _ in $(seq 90); do
+      s=$(ls -t "$r/hypr" 2>/dev/null | head -1)
+      if [ -n "$s" ] && [ -S "$r/hypr/$s/.socket.sock" ]; then
+        export HYPRLAND_INSTANCE_SIGNATURE="$s" XDG_CURRENT_DESKTOP=Hyprland XDG_SESSION_TYPE=wayland
+        w=$(cd "$r" && ls -t wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -1)
+        [ -n "$w" ] && export WAYLAND_DISPLAY="$w"
+        break
+      fi
+      sleep 1
+    done
+  fi
+  for _ in $(seq 60); do
+    getent hosts claude.ai >/dev/null 2>&1 && break
+    sleep 1
+  done
+}
+claude_env
 cd "$HOME/brain" || exit 1
 
 # Mark this folder trusted: it's Claude's own empty folder on its own OS,
