@@ -163,7 +163,31 @@ pub fn precheck(req: &EyesReq, busy: bool, indicator_shown: bool) -> Option<Eyes
     }
 }
 
+/// The UI thread's answer to "a capture is starting" (`None`: no answer).
+/// The capture runs only if the icon is confirmed red; otherwise the request
+/// is refused, so no capture ever runs without the indicator (R18).
+pub fn capture_ack(red_shown: Option<bool>) -> Option<EyesResp> {
+    match red_shown {
+        Some(true) => None,
+        _ => Some(EyesResp::Err("capture indicator unavailable".into())),
+    }
+}
+
 // ── Tray ────────────────────────────────────────────────────────────────────
+
+/// While the tray icon can't be shown, try adding it again this often.
+pub const ICON_RETRY: Duration = Duration::from_secs(5);
+
+/// When the UI loop must wake on its own: when the red may end, and, while
+/// the icon is missing, for the next add attempt. `None`: wait for an event.
+pub fn next_wake(now: std::time::Instant, red_until: Option<std::time::Instant>, icon_shown: bool) -> Option<std::time::Instant> {
+    let red = red_until.map(|t| t.max(now + Duration::from_millis(50)));
+    let retry = (!icon_shown).then(|| now + ICON_RETRY);
+    match (red, retry) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NotifyOp {
@@ -340,6 +364,30 @@ mod tests {
         assert_eq!(page_for(true, false), Some(Page::Idle));
         assert_eq!(page_for(true, true), None);
         assert_eq!(page_for(false, false), None);
+    }
+
+    #[test]
+    fn capture_runs_only_after_a_red_ack() {
+        assert_eq!(capture_ack(Some(true)), None);
+        let refused = Some(EyesResp::Err("capture indicator unavailable".into()));
+        // The UI couldn't show red, or never answered (dropped / timed out).
+        assert_eq!(capture_ack(Some(false)), refused);
+        assert_eq!(capture_ack(None), refused);
+    }
+
+    #[test]
+    fn wakes_for_red_end_and_icon_retry() {
+        let now = std::time::Instant::now();
+        let red = now + Duration::from_secs(2);
+        // Icon shown, nothing red: sleep until an event.
+        assert_eq!(next_wake(now, None, true), None);
+        // Red: wake when it may end (never in the past).
+        assert_eq!(next_wake(now, Some(red), true), Some(red));
+        assert_eq!(next_wake(now, Some(now - Duration::from_secs(1)), true), Some(now + Duration::from_millis(50)));
+        // Icon missing: retry within 5 s; the earlier of the two wins.
+        assert_eq!(next_wake(now, None, false), Some(now + ICON_RETRY));
+        assert_eq!(next_wake(now, Some(red), false), Some(red));
+        assert_eq!(next_wake(now, Some(now + Duration::from_secs(9)), false), Some(now + ICON_RETRY));
     }
 
     #[test]

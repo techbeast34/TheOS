@@ -18,7 +18,7 @@ mod link;
 mod pin;
 mod tray;
 
-use deskcompanion::{page_for, Page};
+use deskcompanion::{next_wake, page_for, Page};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,7 +64,8 @@ impl Config {
 pub enum Ui {
     Connected,
     Disconnected,
-    CaptureStart,
+    /// A capture wants to start; answer whether the icon is showing red.
+    CaptureStart(tokio::sync::oneshot::Sender<bool>),
     CaptureEnd,
     /// Explorer restarted: the tray icon must be added again.
     TaskbarCreated,
@@ -128,12 +129,12 @@ fn run() -> anyhow::Result<()> {
                 connected = now;
             }
             Event::UserEvent(Ui::TaskbarCreated) => tray.taskbar_created(),
-            Event::UserEvent(Ui::CaptureStart) => {
+            Event::UserEvent(Ui::CaptureStart(ack)) => {
                 capturing = true;
-                if red_until.is_none() {
-                    tray.notify_capture();
-                }
+                // R19: the notification once per burst (when the icon turns red).
+                let red = if red_until.is_none() { tray.notify_capture() } else { tray.set(State::Capturing) };
                 red_until = Some(Instant::now() + RED_MIN);
+                let _ = ack.send(red);
             }
             Event::UserEvent(Ui::CaptureEnd) => capturing = false,
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
@@ -156,8 +157,10 @@ fn run() -> anyhow::Result<()> {
             (None, false) => State::Idle,
         };
         tray.set(state);
-        *flow = match red_until {
-            Some(t) => ControlFlow::WaitUntil(t.max(Instant::now() + Duration::from_millis(50))),
+        // While the icon is missing (Explorer not back yet, or an add failed),
+        // wake every 5 s: the `set` above then tries NIM_ADD again.
+        *flow = match next_wake(Instant::now(), red_until, tray.is_shown()) {
+            Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
         };
     });

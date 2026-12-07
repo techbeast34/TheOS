@@ -145,9 +145,10 @@ impl Tray {
     /// Turn red and show the notification (Windows shows it as a toast).
     /// R19: one notification per capture burst (called when the icon turns
     /// red, not on every request); the red icon itself covers every capture.
-    pub fn notify_capture(&self) {
+    /// Returns whether the icon is showing red.
+    pub fn notify_capture(&self) -> bool {
         if !self.set(State::Capturing) {
-            return;
+            return false;
         }
         let mut d = self.data();
         d.uFlags = NIF_INFO;
@@ -157,6 +158,12 @@ impl Tray {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
         }
+        true
+    }
+
+    /// The icon is on the taskbar.
+    pub fn is_shown(&self) -> bool {
+        self.shown.get().is_some()
     }
 
     pub fn remove(&self) {

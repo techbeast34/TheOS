@@ -6,7 +6,7 @@
 //! shows the cockpit while this link is up.
 
 use crate::{eyes, pin, Config, Ui};
-use deskcompanion::{pong_overdue, precheck, PING_EVERY, REQUEST_TIMEOUT};
+use deskcompanion::{capture_ack, pong_overdue, precheck, PING_EVERY, REQUEST_TIMEOUT};
 use futures_util::{SinkExt, StreamExt};
 use proto::{request_id, EyesReply, EyesRequest, EyesResp};
 use std::future::Future;
@@ -20,6 +20,30 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::Connector;
 
 const RETRY: Duration = Duration::from_secs(5);
+/// How long to wait for the UI thread to confirm the icon is red.
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Held for the life of one capture: marks the worker busy, and on any exit
+/// (a normal return, a refusal, or a panic unwinding the blocking task)
+/// clears that and lets the tray leave red.
+struct CaptureGuard {
+    busy: Arc<AtomicBool>,
+    proxy: EventLoopProxy<Ui>,
+}
+
+impl CaptureGuard {
+    fn new(busy: &Arc<AtomicBool>, proxy: &EventLoopProxy<Ui>) -> CaptureGuard {
+        busy.store(true, Ordering::SeqCst);
+        CaptureGuard { busy: busy.clone(), proxy: proxy.clone() }
+    }
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::SeqCst);
+        let _ = self.proxy.send_event(Ui::CaptureEnd);
+    }
+}
 
 /// Runs forever on its own thread: connect, serve, and retry every 5 s.
 /// `indicator` is true while the tray icon is on the taskbar (set by the UI thread).
@@ -71,17 +95,21 @@ async fn session(config: &Config, proxy: &EventLoopProxy<Ui>, indicator: &Atomic
                             continue;
                         }
                         // Every request reads the screen or its UI: the tray goes red
-                        // until the capture itself ends (CaptureEnd from the worker).
-                        let _ = proxy.send_event(Ui::CaptureStart);
-                        worker_busy.store(true, Ordering::SeqCst);
-                        let (busy, proxy) = (worker_busy.clone(), proxy.clone());
-                        let work = tokio::task::spawn_blocking(move || {
-                            let r = eyes::answer(req);
-                            busy.store(false, Ordering::SeqCst);
-                            let _ = proxy.send_event(Ui::CaptureEnd);
-                            r
-                        });
+                        // first, and the capture runs only once the UI thread confirms
+                        // the icon is showing red (R18).
+                        let guard = CaptureGuard::new(worker_busy, proxy);
+                        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                        let _ = proxy.send_event(Ui::CaptureStart(ack_tx));
                         job = Some(Box::pin(async move {
+                            let ack = tokio::time::timeout(ACK_TIMEOUT, ack_rx).await.ok().and_then(|r| r.ok());
+                            if let Some(refused) = capture_ack(ack) {
+                                drop(guard);
+                                return (id, refused);
+                            }
+                            let work = tokio::task::spawn_blocking(move || {
+                                let _guard = guard;
+                                eyes::answer(req)
+                            });
                             let resp = match tokio::time::timeout(REQUEST_TIMEOUT, work).await {
                                 Ok(Ok(r)) => r,
                                 Ok(Err(e)) => EyesResp::Err(format!("eyes task failed: {e}")),
