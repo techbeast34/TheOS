@@ -113,7 +113,7 @@ async fn answer(State(hub): State<Arc<Hub>>, axum::Extension(Gated(gated)): axum
     }
     let id = body.get("ask_id").and_then(|v| v.as_u64()).unwrap_or(0);
     let a = body.get("answer").and_then(|v| v.as_str()).unwrap_or("");
-    match hub.answer(id, a, "cockpit", None) {
+    match hub.answer(id, a, if gated { "bridge" } else { "cockpit" }, None) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }
@@ -175,7 +175,7 @@ pub(super) fn handle_client(hub: &Hub, text: &str, gated: bool) {
         Some("answer") => {
             let id = v.get("ask_id").and_then(|x| x.as_u64()).unwrap_or(0);
             let a = v.get("answer").and_then(|x| x.as_str()).unwrap_or("");
-            let _ = hub.answer(id, a, "cockpit", None);
+            let _ = hub.answer(id, a, if gated { "bridge" } else { "cockpit" }, None);
         }
         Some("pause") => {
             let op = match v.get("op").and_then(|x| x.as_str()).unwrap_or("toggle") {
@@ -201,8 +201,8 @@ pub(super) fn handle_client(hub: &Hub, text: &str, gated: bool) {
         Some("presence") => {
             // The "I'm here" button. Only the cockpit can set presence.
             match v.get("op").and_then(|x| x.as_str()) {
-                Some("here") => hub.set_presence(true, "cockpit"),
-                Some("away") => hub.set_presence(false, "cockpit"),
+                Some("here") => hub.set_presence(true, if gated { "bridge" } else { "cockpit" }),
+                Some("away") => hub.set_presence(false, if gated { "bridge" } else { "cockpit" }),
                 _ => {}
             }
         }

@@ -665,7 +665,12 @@ impl EyesLink {
 async fn eyes_session(hub: Arc<Hub>, mut sock: WebSocket) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let link = EyesLink::new(tx.clone());
-    *hub.eyes.lock().unwrap() = Some(link.clone());
+    let old = hub.eyes.lock().unwrap().replace(link.clone());
+    if old.is_some() {
+        // Only one Windows app should ever be connected: a second one is worth a look.
+        hub.emit(Event::new("sys.warn").title("Bridge link replaced")
+            .text("A new /eyes connection replaced the existing one (Desk Companion restarted, or a second client has the key)."));
+    }
     loop {
         tokio::select! {
             out = rx.recv() => match out {
@@ -874,7 +879,28 @@ mod tests {
         note_human(&hub, "usbrelay:mouse");
         handle_client(&hub, &msg, true);
         assert!(hub.open_asks().is_empty());
-        assert_eq!(task.await.unwrap().unwrap()["answer"], "yes");
+        let a = task.await.unwrap().unwrap();
+        assert_eq!(a["answer"], "yes");
+        assert_eq!(a["by"], "bridge", "an answer from the Bridge says so");
+    }
+
+    #[tokio::test]
+    async fn a_second_eyes_link_replacing_the_first_is_a_warning() {
+        let (_d, hub) = hub();
+        let addr = serve_plain(hub.clone(), "k3y").await;
+        let _a = ws_connect(addr, "k3y").await;
+        for _ in 0..100 {
+            if hub.eyes.lock().unwrap().is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let replaced = |h: &Hub| h.history(50, &["sys.warn".into()]).iter().filter(|e| e.title.contains("Bridge link replaced")).count();
+        assert_eq!(replaced(&hub), 0);
+        let _b = ws_connect(addr, "k3y").await;
+        for _ in 0..100 {
+            if replaced(&hub) > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(replaced(&hub), 1);
     }
 
     #[tokio::test]
