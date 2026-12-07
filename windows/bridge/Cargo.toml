@@ -11,20 +11,27 @@ description = "Desk Companion"
 license = "MIT"
 publish = false
 
+# Platform-neutral decisions (tested on Linux: `cargo test --lib`).
+[lib]
+name = "deskcompanion"
+path = "src/logic.rs"
+
 [[bin]]
 name = "deskcompanion"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
 base64 = "0.22"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-png = "0.18"
 proto = { package = "theos-bridge-proto", path = "../../crates/theos-bridge-proto" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+png = "0.18"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
 tao = "0.38"
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }

@@ -18,6 +18,9 @@ mod link;
 mod pin;
 mod tray;
 
+use deskcompanion::{page_for, Page};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -47,7 +50,7 @@ impl Config {
         let dir = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
         let path = std::path::Path::new(&dir).join("DeskCompanion").join("config.json");
         let mut c: Config = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        c.fingerprint = pin::normalize(&c.fingerprint);
+        c.fingerprint = deskcompanion::normalize(&c.fingerprint);
         Some(c)
     }
 
@@ -63,6 +66,8 @@ pub enum Ui {
     Disconnected,
     CaptureStart,
     CaptureEnd,
+    /// Explorer restarted: the tray icon must be added again.
+    TaskbarCreated,
 }
 
 fn main() {
@@ -88,11 +93,16 @@ fn run() -> anyhow::Result<()> {
         // Before any navigation to the host: decides every certificate error.
         pin::install(&webview, c.fingerprint.clone())?;
     }
-    let tray = tray::Tray::new(window.hwnd())?;
+    let indicator = Arc::new(AtomicBool::new(false));
+    let tray = tray::Tray::new(window.hwnd(), indicator.clone())?;
+    let proxy = event_loop.create_proxy();
+    tray::watch_taskbar(window.hwnd(), Box::new(move || {
+        let _ = proxy.send_event(Ui::TaskbarCreated);
+    }));
 
     if let Some(c) = config.clone() {
         let proxy = event_loop.create_proxy();
-        std::thread::spawn(move || link::run(c, proxy));
+        std::thread::spawn(move || link::run(c, proxy, indicator));
     }
 
     let mut connected = false;
@@ -100,18 +110,24 @@ fn run() -> anyhow::Result<()> {
     let mut red_until: Option<Instant> = None;
     event_loop.run(move |event, _, flow| {
         match event {
-            Event::UserEvent(Ui::Connected) => {
-                connected = true;
-                // A fresh load each time: the host may have restarted (new session) since.
-                if let Some(c) = &config {
-                    let mut h = wry::http::HeaderMap::new();
-                    if let Ok(v) = format!("Bearer {}", c.key).parse() {
-                        h.insert(wry::http::header::AUTHORIZATION, v);
+            Event::UserEvent(link @ (Ui::Connected | Ui::Disconnected)) => {
+                let now = matches!(link, Ui::Connected);
+                match (page_for(connected, now), &config) {
+                    (Some(Page::Cockpit), Some(c)) => {
+                        let mut h = wry::http::HeaderMap::new();
+                        if let Ok(v) = format!("Bearer {}", c.key).parse() {
+                            h.insert(wry::http::header::AUTHORIZATION, v);
+                        }
+                        let _ = webview.load_url_with_headers(&format!("https://{}/bridge", c.base()), h);
                     }
-                    let _ = webview.load_url_with_headers(&format!("https://{}/bridge", c.base()), h);
+                    (Some(Page::Idle), _) => {
+                        let _ = webview.load_html(IDLE_HTML);
+                    }
+                    _ => {}
                 }
+                connected = now;
             }
-            Event::UserEvent(Ui::Disconnected) => connected = false,
+            Event::UserEvent(Ui::TaskbarCreated) => tray.taskbar_created(),
             Event::UserEvent(Ui::CaptureStart) => {
                 capturing = true;
                 if red_until.is_none() {
@@ -125,7 +141,10 @@ fn run() -> anyhow::Result<()> {
                 *flow = ControlFlow::Exit;
                 return;
             }
-            Event::LoopDestroyed => tray.remove(),
+            Event::LoopDestroyed => {
+                tray.remove();
+                return;
+            }
             _ => {}
         }
         if red_until.is_some_and(|t| !capturing && Instant::now() >= t) {

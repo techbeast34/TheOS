@@ -2,12 +2,11 @@
 //! WebView2 window and the `/eyes` client accept exactly one certificate, the
 //! one whose SHA-256 (over its DER) matches the configured fingerprint.
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use sha2::{Digest, Sha256};
+use deskcompanion::{fingerprint, pem_to_der};
 use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_14, COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
@@ -17,28 +16,14 @@ use webview2_com::ServerCertificateErrorDetectedEventHandler;
 use windows::core::{Interface, PWSTR};
 use wry::WebViewExtWindows;
 
-/// Lowercase hex without separators.
-pub fn normalize(fp: &str) -> String {
-    fp.chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_lowercase()).collect()
-}
-
-pub fn fingerprint(der: &[u8]) -> String {
-    Sha256::digest(der).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The DER inside the first PEM block.
-fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
-    let body: String = pem
-        .lines()
-        .skip_while(|l| !l.starts_with("-----BEGIN"))
-        .skip(1)
-        .take_while(|l| !l.starts_with("-----END"))
-        .collect();
-    STANDARD.decode(body.trim()).ok()
-}
-
 /// WebView2: on a certificate error, allow only the pinned certificate.
 /// ICoreWebView2_14 (runtime 1.0.1245+) is the first with this event.
+///
+/// Known, accepted limit: WebView2 asks only when the certificate *fails*
+/// normal validation. A certificate for the host's address that chains to a
+/// root Windows trusts never reaches this handler, so the pin isn't checked.
+/// Getting such a root trusted takes admin rights in the guest, and an admin
+/// can read the Bridge key anyway. The `/eyes` client (rustls) always checks the pin.
 pub fn install(webview: &wry::WebView, pinned: String) -> anyhow::Result<()> {
     let core = webview.webview().cast::<ICoreWebView2_14>()?;
     let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {

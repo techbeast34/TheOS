@@ -1,25 +1,49 @@
-//! Messages on the Bridge's `/eyes` websocket. theosd sends an [`EyesReq`] as one
-//! text frame; the Windows app answers with one [`EyesResp`] text frame. One
-//! request at a time: the reply is to the last request sent.
+//! Messages on the Bridge's `/eyes` websocket. theosd sends an [`EyesRequest`]
+//! as one text frame; the Windows app answers with one [`EyesReply`] text frame
+//! carrying the same `id`. The app runs one request at a time: a request that
+//! arrives while another runs gets `Err("busy")`, and a request that takes
+//! longer than 30 s gets `Err("timed out")`. Replies to requests the host has
+//! given up on can still arrive later; match them by `id` and drop them.
 //!
 //! The JSON, by example:
 //!
 //! ```text
-//! requests  {"type":"shot","scale":0.5}
-//!           {"type":"ui_tree","max_depth":8}
-//!           {"type":"invoke","path":"0/3/1","action":"invoke"}   // invoke | toggle | select | focus
-//!           {"type":"cursor"}
-//! replies   {"type":"png","data":"<base64 PNG>"}
-//!           {"type":"tree","data":{"name":…,"role":…,"rect":[x,y,w,h],"path":"0/3","children":[…]}}
-//!           {"type":"cursor","data":{"x":-1920,"y":40}}                   // virtual-screen pixels
-//!           {"type":"ok"}
-//!           {"type":"err","data":"no element at 0/9"}
+//! requests  {"id":1,"req":{"type":"shot","scale":0.5}}
+//!           {"id":2,"req":{"type":"ui_tree","max_depth":8}}         // depth clamped to 64
+//!           {"id":3,"req":{"type":"invoke","path":"0/3/1","action":"invoke"}}   // invoke | toggle | select | focus
+//!           {"id":4,"req":{"type":"cursor"}}
+//! replies   {"id":1,"resp":{"type":"png","data":"<base64 PNG>"}}
+//!           {"id":2,"resp":{"type":"tree","data":{"name":…,"role":…,"rect":[x,y,w,h],"path":"0/3","children":[…]}}}
+//!           {"id":4,"resp":{"type":"cursor","data":{"x":-1920,"y":40}}}          // virtual-screen pixels
+//!           {"id":3,"resp":{"type":"ok"}}
+//!           {"id":3,"resp":{"type":"err","data":"no element at 0/9"}}
 //! ```
 //!
-//! `path` is a UI Automation element's index path from the desktop root
-//! (child indices in the control view, joined with `/`; `""` is the root).
+//! A tree cut short (node cap or the 10 s walk deadline) has `"truncated": true`
+//! on its root. `path` is a UI Automation element's index path from the desktop
+//! root (child indices in the control view, joined with `/`; `""` is the root).
+//! A request that doesn't parse is answered with the `id` it carried, or 0.
 
 use serde::{Deserialize, Serialize};
+
+/// A request on the wire: `{"id": …, "req": {…}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EyesRequest {
+    pub id: u64,
+    pub req: EyesReq,
+}
+
+/// A reply on the wire: `{"id": <the request's id>, "resp": {…}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EyesReply {
+    pub id: u64,
+    pub resp: EyesResp,
+}
+
+/// The `id` of a request frame, even one whose `req` doesn't parse (0 if none).
+pub fn request_id(frame: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(frame).ok().and_then(|v| v.get("id")?.as_u64()).unwrap_or(0)
+}
 
 /// The host's question to the Windows app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,10 +107,35 @@ mod tests {
     #[test]
     fn png_base64_roundtrip() {
         let bytes = vec![0x89, b'P', b'N', b'G', 0, 255, 10];
-        let v = serde_json::to_value(EyesResp::Png(bytes.clone())).unwrap();
-        assert_eq!(v, json!({"type": "png", "data": "iVBORwD/Cg=="}));
-        assert_eq!(serde_json::from_value::<EyesResp>(v).unwrap(), EyesResp::Png(bytes));
+        let reply = EyesReply { id: 3, resp: EyesResp::Png(bytes.clone()) };
+        let v = serde_json::to_value(&reply).unwrap();
+        assert_eq!(v, json!({"id": 3, "resp": {"type": "png", "data": "iVBORwD/Cg=="}}));
+        assert_eq!(serde_json::from_value::<EyesReply>(v).unwrap(), reply);
         assert!(serde_json::from_value::<EyesResp>(json!({"type": "png", "data": "not base64!"})).is_err());
+    }
+
+    #[test]
+    fn request_envelope_carries_the_id() {
+        let r = EyesRequest { id: 42, req: EyesReq::Shot { scale: 0.25 } };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v, json!({"id": 42, "req": {"type": "shot", "scale": 0.25}}));
+        assert_eq!(serde_json::from_value::<EyesRequest>(v).unwrap(), r);
+        // An id is required.
+        assert!(serde_json::from_value::<EyesRequest>(json!({"req": {"type": "cursor"}})).is_err());
+    }
+
+    #[test]
+    fn reply_envelope_echoes_the_id() {
+        let r = EyesReply { id: u64::MAX, resp: EyesResp::Err("timed out".into()) };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v, json!({"id": u64::MAX, "resp": {"type": "err", "data": "timed out"}}));
+        assert_eq!(serde_json::from_value::<EyesReply>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn request_id_is_recovered_from_a_bad_request() {
+        assert_eq!(request_id(r#"{"id": 9, "req": {"type": "nope"}}"#), 9);
+        assert_eq!(request_id("not json"), 0);
     }
 
     #[test]

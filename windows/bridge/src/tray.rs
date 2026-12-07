@@ -2,10 +2,16 @@
 //! green "Connected", red while the host captures the screen. The capture
 //! notification names Claude on purpose: it is the humans' honesty cue, so it
 //! stays even though it is a stealth tell (design section 7).
+//!
+//! The icon's visibility is shared with the `/eyes` worker (`shown_flag`):
+//! while it can't be shown, screenshots and UI trees are refused (R18).
 
+use deskcompanion::{show_icon, NotifyOp};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -84,15 +90,18 @@ pub struct Tray {
     icons: [HICON; 3],
     shown: Cell<Option<State>>,
     added: Cell<bool>,
+    visible: Arc<AtomicBool>,
 }
 
 impl Tray {
-    pub fn new(hwnd: isize) -> anyhow::Result<Tray> {
+    /// `visible` is set while the icon is on the taskbar.
+    pub fn new(hwnd: isize, visible: Arc<AtomicBool>) -> anyhow::Result<Tray> {
         let t = Tray {
             hwnd: HWND(hwnd as *mut _),
             icons: [make_icon(State::Idle), make_icon(State::Connected), make_icon(State::Capturing)],
             shown: Cell::new(None),
             added: Cell::new(false),
+            visible,
         };
         t.set(State::Idle);
         Ok(t)
@@ -102,24 +111,44 @@ impl Tray {
         NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() }
     }
 
-    pub fn set(&self, state: State) {
+    /// Show `state`. Returns whether the icon is on the taskbar.
+    pub fn set(&self, state: State) -> bool {
         if self.shown.get() == Some(state) {
-            return;
+            return true;
         }
         let mut d = self.data();
         d.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         d.hIcon = self.icons[state as usize];
         copy_wide(&mut d.szTip, state.tip());
-        let msg = if self.added.get() { NIM_MODIFY } else { NIM_ADD };
-        if unsafe { Shell_NotifyIconW(msg, &d) }.as_bool() {
-            self.added.set(true);
-            self.shown.set(Some(state));
-        }
+        let mut added = self.added.get();
+        let ok = show_icon(&mut added, |op| {
+            let msg = match op {
+                NotifyOp::Add => NIM_ADD,
+                NotifyOp::Modify => NIM_MODIFY,
+            };
+            unsafe { Shell_NotifyIconW(msg, &d) }.as_bool()
+        });
+        self.added.set(added);
+        self.shown.set(ok.then_some(state));
+        self.visible.store(ok, Ordering::SeqCst);
+        ok
     }
 
-    /// The notification shown when a capture starts (Windows shows it as a toast).
+    /// Explorer restarted (TaskbarCreated): its tray forgot our icon; add it again.
+    pub fn taskbar_created(&self) {
+        let state = self.shown.get().unwrap_or(State::Idle);
+        self.added.set(false);
+        self.shown.set(None);
+        self.set(state);
+    }
+
+    /// Turn red and show the notification (Windows shows it as a toast).
+    /// R19: one notification per capture burst (called when the icon turns
+    /// red, not on every request); the red icon itself covers every capture.
     pub fn notify_capture(&self) {
-        self.set(State::Capturing);
+        if !self.set(State::Capturing) {
+            return;
+        }
         let mut d = self.data();
         d.uFlags = NIF_INFO;
         d.dwInfoFlags = NIIF_WARNING;
@@ -131,11 +160,32 @@ impl Tray {
     }
 
     pub fn remove(&self) {
+        self.visible.store(false, Ordering::SeqCst);
         if self.added.replace(false) {
+            self.shown.set(None);
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
             }
         }
+    }
+}
+
+/// Call `on_created` (on the window's thread) whenever Explorer broadcasts
+/// TaskbarCreated. That message is sent straight to top-level windows'
+/// window procedures, so it needs a subclass, not a message-loop hook.
+pub fn watch_taskbar(hwnd: isize, on_created: Box<dyn Fn()>) {
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+        let (taskbar_created, cb) = unsafe { &*(data as *const (u32, Box<dyn Fn()>)) };
+        if msg == *taskbar_created {
+            cb();
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+    let id = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    // Lives as long as the window: leaked on purpose.
+    let data = Box::into_raw(Box::new((id, on_created))) as usize;
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), 0x7a59, data);
     }
 }
 

@@ -29,16 +29,22 @@ pub fn write_bundle(out: &Path, installer: &Path, key: &str, cert_pem: &[u8], ho
     let fingerprint = cert_fingerprint(cert_pem)?;
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     let setup = out.join(INSTALLER_NAME);
-    std::fs::copy(installer, &setup).with_context(|| format!("copying {}", installer.display()))?;
-    // A store copy is read-only; the bundle's copy should be replaceable next time.
-    std::fs::set_permissions(&setup, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    let mut src = std::fs::File::open(installer).with_context(|| format!("opening {}", installer.display()))?;
+    std::io::copy(&mut src, &mut create_fresh(&setup, 0o644)?).with_context(|| format!("copying {}", installer.display()))?;
     let cfg = json!({"host": host.to_string(), "port": port, "key": key, "fingerprint": fingerprint});
     let path = out.join("config.json");
-    let _ = std::fs::remove_file(&path);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    std::io::Write::write_all(&mut f, serde_json::to_string_pretty(&cfg)?.as_bytes())?;
+    std::io::Write::write_all(&mut create_fresh(&path, 0o600)?, serde_json::to_string_pretty(&cfg)?.as_bytes())?;
     Ok(json!({"ok": true, "installer": setup, "config": path, "host": host.to_string(), "port": port, "fingerprint": fingerprint}))
+}
+
+/// A new file at `path`: whatever was there (a symlink included) is removed
+/// first, and `create_new` refuses to follow anything that reappears.
+fn create_fresh(path: &Path, mode: u32) -> Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("removing {}", path.display())),
+        _ => {}
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(path).with_context(|| format!("creating {}", path.display()))
 }
 
 /// The CLI: read the key and certificate theosd made, and br0's address. Needs root.
@@ -90,6 +96,24 @@ mod tests {
         write_bundle(&out, &setup, &"22".repeat(32), pem.as_bytes(), "10.0.0.1".parse().unwrap(), 7443).unwrap();
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("config.json")).unwrap()).unwrap();
         assert_eq!(cfg["key"], "22".repeat(32));
+    }
+
+    #[test]
+    fn symlinks_in_the_bundle_are_replaced_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = tmp.path().join("s.exe");
+        std::fs::write(&setup, b"MZ new").unwrap();
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        let out = tmp.path().join("b");
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(&victim, out.join(INSTALLER_NAME)).unwrap();
+        std::os::unix::fs::symlink(&victim, out.join("config.json")).unwrap();
+        let pem = rcgen::generate_simple_self_signed(vec!["10.0.0.1".into()]).unwrap().cert.pem();
+        write_bundle(&out, &setup, &"ab".repeat(32), pem.as_bytes(), "10.0.0.1".parse().unwrap(), 7443).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(!std::fs::symlink_metadata(out.join(INSTALLER_NAME)).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(out.join(INSTALLER_NAME)).unwrap(), b"MZ new");
     }
 
     #[test]

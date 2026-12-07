@@ -3,13 +3,18 @@
 //! * `Shot`: DXGI Desktop Duplication of every output, composited at the
 //!   outputs' virtual-screen positions into one PNG, box-filtered to `scale`.
 //!   Rotated outputs are copied unrotated.
-//! * `UiTree`: UI Automation's control view from the desktop root.
+//! * `UiTree`: UI Automation's control view from the desktop root, depth
+//!   clamped to 64, cut off (`truncated`) at 5000 nodes or after 10 s. Each UIA
+//!   call gives up after 2 s (IUIAutomation2 timeouts), so one hung app can't
+//!   stall the walk.
 //! * `Invoke`: a UIA pattern on the element at an index path.
 //! * `Cursor`: `GetCursorPos` (virtual-screen pixels; the process is per-monitor DPI aware).
 
 use anyhow::{anyhow, bail, Context, Result};
+use deskcompanion::{clamp_depth, downscale, parse_path, role_name, walk, WALK_DEADLINE};
 use proto::{EyesReq, EyesResp};
 use serde_json::{json, Value};
+use std::time::Instant;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -22,6 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// A tree larger than this is cut off (`"truncated": true` on the root).
 const MAX_NODES: usize = 5000;
+/// IUIAutomation2 connection and transaction timeouts, in ms.
+const UIA_TIMEOUT_MS: u32 = 2000;
 
 pub fn answer(req: EyesReq) -> EyesResp {
     let r = match req {
@@ -79,35 +86,6 @@ fn shot(scale: f32) -> Result<Vec<u8>> {
     Ok(png_bytes)
 }
 
-/// Box filter: each output pixel is the mean of the source pixels it covers.
-fn downscale(w: usize, h: usize, rgb: Vec<u8>, scale: f32) -> (usize, usize, Vec<u8>) {
-    let (nw, nh) = (((w as f32 * scale).round() as usize).max(1), ((h as f32 * scale).round() as usize).max(1));
-    if (nw, nh) == (w, h) {
-        return (w, h, rgb);
-    }
-    let mut out = vec![0u8; nw * nh * 3];
-    for oy in 0..nh {
-        let (y0, y1) = (oy * h / nh, ((oy + 1) * h / nh).max(oy * h / nh + 1));
-        for ox in 0..nw {
-            let (x0, x1) = (ox * w / nw, ((ox + 1) * w / nw).max(ox * w / nw + 1));
-            let mut sum = [0u32; 3];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = (y * w + x) * 3;
-                    for c in 0..3 {
-                        sum[c] += rgb[p + c] as u32;
-                    }
-                }
-            }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            for c in 0..3 {
-                out[(oy * nw + ox) * 3 + c] = (sum[c] / n) as u8;
-            }
-        }
-    }
-    (nw, nh, out)
-}
-
 fn capture_all() -> Result<Vec<Frame>> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
     let mut frames = Vec::new();
@@ -137,23 +115,54 @@ fn capture_output(adapter: &IDXGIAdapter1, output: &IDXGIOutput, rect: RECT) -> 
     }
     let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (device.context("no device")?, ctx.context("no context")?);
     let dup = unsafe { output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)? };
-    // The first frame after DuplicateOutput carries the whole desktop image;
-    // a timeout only means nothing changed yet, so try a few times.
-    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-    let mut resource = None;
-    let mut tries = 0;
-    loop {
+    // The first frame after DuplicateOutput normally carries the whole desktop.
+    // If it reports no present yet (LastPresentTime 0), wait briefly for a newer
+    // one, but keep the first as the fallback when nothing new arrives.
+    let mut staging: Option<ID3D11Texture2D> = None;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    for _ in 0..4 {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
         match unsafe { dup.AcquireNextFrame(500, &mut info, &mut resource) } {
-            Ok(()) if info.LastPresentTime != 0 || tries >= 3 => break,
-            Ok(()) => unsafe { dup.ReleaseFrame()? },
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT && tries < 3 => {}
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                if staging.is_some() {
+                    break;
+                }
+                continue;
+            }
             Err(e) => return Err(e.into()),
         }
-        tries += 1;
+        let copied = (|| -> Result<()> {
+            let tex: ID3D11Texture2D = resource.context("no desktop image")?.cast()?;
+            if staging.is_none() {
+                unsafe { tex.GetDesc(&mut desc) };
+                staging = Some(staging_texture(&device, &desc)?);
+            }
+            unsafe { ctx.CopyResource(staging.as_ref().unwrap(), &tex) };
+            Ok(())
+        })();
+        unsafe { dup.ReleaseFrame()? };
+        copied?;
+        if info.LastPresentTime != 0 {
+            break;
+        }
     }
-    let tex: ID3D11Texture2D = resource.context("no desktop image")?.cast()?;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { tex.GetDesc(&mut desc) };
+    let staging = staging.context("no desktop frame arrived")?;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+    let (w, h) = (desc.Width as usize, desc.Height as usize);
+    let mut bgra = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), w * 4) };
+        bgra[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+    }
+    unsafe { ctx.Unmap(&staging, 0) };
+    Ok(Frame { rect, w, h, bgra })
+}
+
+/// A CPU-readable copy target matching the desktop texture.
+fn staging_texture(device: &ID3D11Device, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
     let staging_desc = D3D11_TEXTURE2D_DESC {
         Width: desc.Width,
         Height: desc.Height,
@@ -168,21 +177,7 @@ fn capture_output(adapter: &IDXGIAdapter1, output: &IDXGIOutput, rect: RECT) -> 
     };
     let mut staging = None;
     unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-    let staging = staging.context("no staging texture")?;
-    unsafe {
-        ctx.CopyResource(&staging, &tex);
-        dup.ReleaseFrame()?;
-    }
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-    let (w, h) = (desc.Width as usize, desc.Height as usize);
-    let mut bgra = vec![0u8; w * h * 4];
-    for y in 0..h {
-        let row = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), w * 4) };
-        bgra[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
-    }
-    unsafe { ctx.Unmap(&staging, 0) };
-    Ok(Frame { rect, w, h, bgra })
+    staging.context("no staging texture")
 }
 
 // ── UI Automation ───────────────────────────────────────────────────────────
@@ -190,7 +185,13 @@ fn capture_output(adapter: &IDXGIAdapter1, output: &IDXGIOutput, rect: RECT) -> 
 fn automation() -> Result<(IUIAutomation, IUIAutomationTreeWalker)> {
     // MTA on this worker thread; S_FALSE (already initialised) is fine.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let uia: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+    // CUIAutomation8 (Windows 8+) implements IUIAutomation2, which has the timeouts.
+    let uia2: IUIAutomation2 = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
+    unsafe {
+        uia2.SetConnectionTimeout(UIA_TIMEOUT_MS)?;
+        uia2.SetTransactionTimeout(UIA_TIMEOUT_MS)?;
+    }
+    let uia: IUIAutomation = uia2.cast()?;
     let walker = unsafe { uia.ControlViewWalker()? };
     Ok((uia, walker))
 }
@@ -201,42 +202,25 @@ fn children(walker: &IUIAutomationTreeWalker, el: &IUIAutomationElement) -> impl
     std::iter::successors(first, move |c| unsafe { walker.GetNextSiblingElement(c) }.ok())
 }
 
+/// `{name, role, rect: [x, y, w, h], path, children}` (paths and limits: `walk`).
 fn ui_tree(max_depth: u32) -> Result<Value> {
     let (uia, walker) = automation()?;
     let root = unsafe { uia.GetRootElement()? };
-    let mut budget = MAX_NODES;
-    let mut tree = node(&walker, &root, String::new(), max_depth, &mut budget);
-    if budget == 0 {
-        tree["truncated"] = json!(true);
-    }
-    Ok(tree)
+    let deadline = Instant::now() + WALK_DEADLINE;
+    Ok(walk(&root, |el| children(&walker, el), describe, clamp_depth(max_depth), MAX_NODES, || Instant::now() >= deadline))
 }
 
-/// `{name, role, rect: [x, y, w, h], path, children}`; `path` is the child
-/// indices from the root, joined with `/` (the root is `""`).
-fn node(walker: &IUIAutomationTreeWalker, el: &IUIAutomationElement, path: String, depth: u32, budget: &mut usize) -> Value {
-    *budget = budget.saturating_sub(1);
+fn describe(el: &IUIAutomationElement) -> Value {
     let name = unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default();
-    let role = unsafe { el.CurrentControlType() }.map(role_name).unwrap_or("unknown");
+    let role = unsafe { el.CurrentControlType() }.map(|t| role_name(t.0)).unwrap_or("unknown");
     let r = unsafe { el.CurrentBoundingRectangle() }.unwrap_or_default();
-    let mut kids = Vec::new();
-    if depth > 0 {
-        for (i, c) in children(walker, el).enumerate() {
-            if *budget == 0 {
-                break;
-            }
-            let p = if path.is_empty() { i.to_string() } else { format!("{path}/{i}") };
-            kids.push(node(walker, &c, p, depth - 1, budget));
-        }
-    }
-    json!({"name": name, "role": role, "rect": [r.left, r.top, r.right - r.left, r.bottom - r.top], "path": path, "children": kids})
+    json!({"name": name, "role": role, "rect": [r.left, r.top, r.right - r.left, r.bottom - r.top]})
 }
 
 fn element_at(path: &str) -> Result<IUIAutomationElement> {
     let (uia, walker) = automation()?;
     let mut el = unsafe { uia.GetRootElement()? };
-    for part in path.split('/').filter(|p| !p.is_empty()) {
-        let i: usize = part.parse().map_err(|_| anyhow!("bad path segment {part:?}"))?;
+    for i in parse_path(path).map_err(|e| anyhow!(e))? {
         el = children(&walker, &el).nth(i).ok_or_else(|| anyhow!("no element at {path}"))?;
     }
     Ok(el)
@@ -254,16 +238,4 @@ fn invoke(path: &str, action: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// UIA control type ids (50000..=50040) as short names.
-fn role_name(t: UIA_CONTROLTYPE_ID) -> &'static str {
-    const NAMES: [&str; 41] = [
-        "button", "calendar", "checkbox", "combobox", "edit", "hyperlink", "image", "listitem", "list", "menu",
-        "menubar", "menuitem", "progressbar", "radiobutton", "scrollbar", "slider", "spinner", "statusbar", "tab", "tabitem",
-        "text", "toolbar", "tooltip", "tree", "treeitem", "custom", "group", "thumb", "datagrid", "dataitem",
-        "document", "splitbutton", "window", "pane", "header", "headeritem", "table", "titlebar", "separator", "semanticzoom",
-        "appbar",
-    ];
-    usize::try_from(t.0 - 50000).ok().and_then(|i| NAMES.get(i).copied()).unwrap_or("unknown")
 }
