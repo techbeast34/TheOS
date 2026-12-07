@@ -48,13 +48,16 @@ pub struct ShotGeo {
     pub scale: f32,
 }
 
-/// A pixel of the shot's PNG to virtual-screen coordinates (what `--vm` clicks take).
+/// A pixel of the shot's PNG to virtual-screen coordinates (what `--vm` clicks take): the
+/// virtual-screen pixel under the image pixel's centre.
 pub fn image_to_screen(g: &ShotGeo, ix: i32, iy: i32) -> Result<(i32, i32)> {
     anyhow::ensure!(g.scale > 0.0 && g.scale <= 1.0, "bad screenshot scale {}", g.scale);
     let s = g.scale as f64;
     let (w, h) = ((g.size[0] as f64 * s).round() as i32, (g.size[1] as f64 * s).round() as i32);
     anyhow::ensure!((0..w).contains(&ix) && (0..h).contains(&iy), "{ix},{iy} is outside the last screenshot ({w}x{h})");
-    Ok((g.origin[0] + (ix as f64 / s).round() as i32, g.origin[1] + (iy as f64 / s).round() as i32))
+    // Aim at the centre of the image pixel, not its corner.
+    let to = |i: i32| ((i as f64 + 0.5) / s).floor() as i32;
+    Ok((g.origin[0] + to(ix), g.origin[1] + to(iy)))
 }
 
 /// The geometry saved next to the newest PNG in `dir` (`<ms>.json`).
@@ -581,9 +584,12 @@ mod tests {
     #[test]
     fn image_points_map_to_the_virtual_screen() {
         let g = ShotGeo { origin: [-1920, -40], size: [4480, 1480], scale: 0.5 };
-        assert_eq!(image_to_screen(&g, 0, 0).unwrap(), (-1920, -40));
-        assert_eq!(image_to_screen(&g, 100, 20).unwrap(), (-1720, 0));
-        assert_eq!(image_to_screen(&g, 2239, 739).unwrap(), (2558, 1438));
+        // The centre of the image pixel: origin + floor((i + 0.5) / scale).
+        assert_eq!(image_to_screen(&g, 0, 0).unwrap(), (-1919, -39));
+        assert_eq!(image_to_screen(&g, 100, 20).unwrap(), (-1719, 1));
+        assert_eq!(image_to_screen(&g, 2239, 739).unwrap(), (2559, 1439));
+        let third = ShotGeo { origin: [0, 0], size: [3000, 3000], scale: 1.0 / 3.0 };
+        assert_eq!(image_to_screen(&third, 1, 0).unwrap(), (4, 1));
         // Outside the image: refused rather than guessed.
         assert!(image_to_screen(&g, 2240, 0).is_err());
         assert!(image_to_screen(&g, -1, 0).is_err());
@@ -596,7 +602,7 @@ mod tests {
         io.shot = Some(ShotGeo { origin: [-1920, 0], size: [3840, 1080], scale: 0.5 });
         let cmd = InputCmd::Click { x: Some(1000), y: Some(100), button: "left".into(), double: false, image: true };
         input_with(&mut io, &cfg(), cmd).unwrap();
-        assert!((io.pos.0 - 80.0).abs() <= 1.0 && (io.pos.1 - 200.0).abs() <= 1.0, "{:?}", io.pos);
+        assert!((io.pos.0 - 81.0).abs() <= 1.0 && (io.pos.1 - 201.0).abs() <= 1.0, "{:?}", io.pos);
         // Without a shot there is nothing to map from.
         let mut io = Fake::new();
         let cmd = InputCmd::Click { x: Some(1), y: Some(1), button: "left".into(), double: false, image: true };
