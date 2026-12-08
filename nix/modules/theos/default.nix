@@ -29,7 +29,7 @@ in
       type = lib.types.attrsOf (lib.types.enum [ "mind" "hands" "desk" "vitals" "mindhands" "all" "mirror" ]);
       default = { };
       example = { "DP-1" = "desk"; "HDMI-A-1" = "mind"; };
-      description = "Per-output role overrides. Unlisted monitors get roles left to right.";
+      description = "Per-output role overrides, keyed by port or `desc:` + the start of the monitor's description (see `theos.mirrors`). Unlisted monitors get roles left to right.";
     };
 
     outputs = lib.mkOption {
@@ -57,11 +57,20 @@ in
         };
       });
       default = { };
-      example = { "HDMI-A-2" = { source = "DP-4"; mode = "1920x1080@60"; }; };
+      example = {
+        "desc:Elgato Systems LLC HD60 X" = { source = "DP-4"; mode = "1920x1080@60"; };
+        "HDMI-A-2" = { source = "DP-4"; };
+      };
       description = ''
         Outputs that show a copy of another output instead of a cockpit role
         (e.g. a capture card). Hyprland mirrors them; `theos session` gives
         them no role, so they never displace MIND/HANDS/DESK.
+
+        Name an output by its port ("HDMI-A-2"), or by the device itself with
+        `desc:` + the start of its description (maker, model and serial from
+        its EDID; see `hyprctl monitors` or `theos displays`), so it stays a
+        mirror whichever port it's plugged into. A port key wins over a
+        `desc:` key for the same output. `source` is a port name.
       '';
     };
 

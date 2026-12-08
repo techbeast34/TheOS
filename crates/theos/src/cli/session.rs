@@ -13,6 +13,11 @@
 //! does the actual mirroring, see `theos.mirrors`) is left out of the count
 //! and gets no cockpit, so it can't steal MIND from a real monitor.
 //!
+//! Keys in both files name an output by its port ("HDMI-A-2") or, to follow
+//! a device from port to port, by `desc:` + the start of its description
+//! (maker, model and serial from its EDID, as `hyprctl monitors` shows them):
+//! the same selector Hyprland's monitor rules take. See `resolve`.
+//!
 //! A capture output can instead show the MEMORY page (a live physical RAM
 //! map), chosen in the Displays panel: it then becomes its own screen, placed
 //! far from the others so the mouse can't wander onto it, still outside the
@@ -42,16 +47,65 @@ pub const MEMORY_WS: u32 = 9;
 /// crosses shared edges), so nothing can be dragged or wander onto it.
 const FAR_X: i64 = 20000;
 
-/// What each capture output shows ("mirror" unless the panel chose "memory").
+/// What the Displays panel chose for each capture output, keyed by its
+/// `theos.mirrors` key (or, if saved before keys could be devices, its port).
 pub fn capture_shows() -> HashMap<String, String> {
-    let v: HashMap<String, String> = std::fs::read_to_string(crate::paths::capture_file())
-        .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    v.into_iter().filter(|(_, s)| s == "memory").collect()
+    std::fs::read_to_string(crate::paths::capture_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-/// Outputs configured as capture outputs (`theos.mirrors`), with their config.
-pub fn configured_mirrors() -> serde_json::Map<String, Value> {
+/// What capture output `out` (configured as `key`) shows: "memory" if the
+/// panel chose it, else "mirror".
+pub fn capture_show(shows: &HashMap<String, String>, key: &str, out: &str) -> &'static str {
+    match shows.get(key).or_else(|| shows.get(out)).map(String::as_str) {
+        Some("memory") => "memory",
+        _ => "mirror",
+    }
+}
+
+/// Outputs configured as capture outputs (`theos.mirrors`): key → config.
+fn configured_mirrors() -> serde_json::Map<String, Value> {
     mirrors().as_object().cloned().unwrap_or_default()
+}
+
+/// Does config key `key` name monitor `m` (an entry of `hyprctl -j monitors
+/// all`)? A port name must match exactly; `desc:X` matches a monitor whose
+/// description starts with X, as in Hyprland's monitor rules.
+pub fn key_matches(key: &str, m: &Value) -> bool {
+    match key.strip_prefix("desc:").map(str::trim) {
+        Some(d) => !d.is_empty() && m["description"].as_str().is_some_and(|s| s.starts_with(d)),
+        None => m["name"].as_str() == Some(key),
+    }
+}
+
+/// Output name → the config key that names it, for the monitors in `all`.
+/// A port key wins over a `desc:` key for the same monitor; between `desc:`
+/// keys, the longest (most specific) wins. Keys naming nothing are dropped.
+pub fn resolve<'a>(keys: impl IntoIterator<Item = &'a String>, all: &[Value]) -> HashMap<String, String> {
+    let keys: Vec<&String> = keys.into_iter().collect();
+    let mut out = HashMap::new();
+    for m in all {
+        let Some(name) = m["name"].as_str() else { continue };
+        let best = keys.iter().filter(|k| key_matches(k, m))
+            .max_by_key(|k| (!k.starts_with("desc:"), k.len()));
+        if let Some(k) = best {
+            out.insert(name.to_string(), (*k).clone());
+        }
+    }
+    out
+}
+
+/// Connected capture outputs: output name → (its `theos.mirrors` key, config).
+pub fn capture_outputs(all: &[Value]) -> HashMap<String, (String, Value)> {
+    let cfg = configured_mirrors();
+    resolve(cfg.keys(), all).into_iter().map(|(out, key)| {
+        let c = cfg[&key].clone();
+        (out, (key, c))
+    }).collect()
+}
+
+/// `hyprctl -j monitors all` (mirrored and disabled outputs included).
+pub fn monitors_all() -> Vec<Value> {
+    hypr(&["monitors", "all"]).ok().and_then(|m| m.as_array().cloned()).unwrap_or_default()
 }
 
 /// Default roles for n monitors (ordered left→right).
@@ -121,21 +175,40 @@ pub fn current_roles() -> Option<HashMap<String, String>> {
     serde_json::from_str(&std::fs::read_to_string(roles_file()).ok()?).ok()
 }
 
-fn overrides() -> HashMap<String, String> {
-    let mut o: HashMap<String, String> = std::fs::read_to_string(crate::paths::monitors_file())
+/// Role overrides by output name, for the monitors in `all`.
+fn overrides(all: &[Value]) -> HashMap<String, String> {
+    let raw: HashMap<String, String> = std::fs::read_to_string(crate::paths::monitors_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let caps = capture_outputs(all);
+    let shows = capture_shows();
+    let o = resolve(raw.keys(), all).into_iter().map(|(out, key)| (out, raw[&key].clone())).collect();
+    merge_overrides(o, &caps, super::displays::saved_roles(), &shows)
+}
+
+/// Combine the role overrides (already by output name) with the capture
+/// outputs, the Displays panel's saved roles and its capture choices.
+fn merge_overrides(
+    mut o: HashMap<String, String>,
+    caps: &HashMap<String, (String, Value)>,
+    saved: impl IntoIterator<Item = (String, String)>,
+    shows: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    // Every connected capture output is a mirror, whatever key named it.
+    for out in caps.keys() {
+        o.insert(out.clone(), "mirror".into());
+    }
     // Roles chosen in the Displays panel win, except over a configured mirror.
-    for (out, role) in super::displays::saved_roles() {
+    for (out, role) in saved {
         if o.get(&out).map(String::as_str) != Some("mirror") {
             o.insert(out, role);
         }
     }
     // A capture output set to show the MEMORY page.
-    for (out, show) in capture_shows() {
-        if o.get(&out).map(String::as_str) == Some("mirror") {
-            o.insert(out, show);
+    for (out, (key, _)) in caps {
+        if capture_show(shows, key, out) == "memory" {
+            o.insert(out.clone(), "memory".into());
         }
     }
     o
@@ -275,24 +348,24 @@ impl Session {
     fn apply(&mut self) -> Result<Vec<Slot>> {
         // Positions saved from the Displays panel win over the nix pins.
         super::displays::apply_saved();
-        let ov = overrides();
 
         // Capture outputs first. Re-point each connected one at its source
         // (or a connected fallback if the source is gone), or make it its own
         // screen for the MEMORY page. This has to come before planning: a
         // mirrored output isn't listed in `monitors` (only `monitors all`),
         // so the plan can't see a capture output until it stops mirroring.
-        let all: Vec<Value> = hypr(&["monitors", "all"]).ok().and_then(|m| m.as_array().cloned()).unwrap_or_default();
-        let mcfg = configured_mirrors();
+        let all = monitors_all();
+        let ov = overrides(&all);
+        let caps = capture_outputs(&all);
         let mut real_all: Vec<&Value> = all.iter()
-            .filter(|m| m["name"].as_str().is_some_and(|n| !mcfg.contains_key(n)) && m["disabled"].as_bool() != Some(true))
+            .filter(|m| m["name"].as_str().is_some_and(|n| !caps.contains_key(n)) && m["disabled"].as_bool() != Some(true))
             .collect();
         real_all.sort_by_key(|m| (m["x"].as_i64().unwrap_or(0), m["y"].as_i64().unwrap_or(0)));
         let real: Vec<String> = real_all.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect();
         let mut capture_changed = false;
         for m in all.iter() {
             let Some(out) = m["name"].as_str() else { continue };
-            let Some(cfg) = mcfg.get(out) else { continue };
+            let Some((_, cfg)) = caps.get(out) else { continue };
             let memory = ov.get(out).map(String::as_str) == Some("memory");
             let mirroring = !matches!(m["mirrorOf"].as_str(), None | Some("none") | Some(""));
             capture_changed |= memory == mirroring;
@@ -469,7 +542,7 @@ pub fn start_claude() -> bool {
 pub fn run(plan_only: bool) -> Out {
     if plan_only {
         let outs = outputs_left_to_right()?;
-        let slots = plan(&outs, &overrides());
+        let slots = plan(&outs, &overrides(&monitors_all()));
         return Ok(json!(slots.iter().map(|s| json!({"output": s.output, "role": s.role, "workspace": s.workspace})).collect::<Vec<_>>()));
     }
     // Wait for the compositor and the daemon.
@@ -601,6 +674,54 @@ mod tests {
         let mut c = children(d.path(), 100);
         c.sort();
         assert_eq!(c, vec![(103, "chromium".to_string()), (104, "foot".to_string())]);
+    }
+
+    fn mons() -> Vec<Value> {
+        vec![
+            json!({"name": "DP-4", "description": "Acme Displays AD27 SN0001"}),
+            json!({"name": "DP-5", "description": "Acme Displays AD24 SN0002"}),
+            json!({"name": "HDMI-A-1", "description": "Elgato Systems LLC HD60 X"}),
+        ]
+    }
+
+    #[test]
+    fn keys_name_a_port_or_a_device() {
+        let m = &mons()[2];
+        assert!(key_matches("HDMI-A-1", m));
+        assert!(!key_matches("HDMI-A-2", m));
+        assert!(key_matches("desc:Elgato Systems LLC HD60 X", m));
+        assert!(key_matches("desc: Elgato Systems LLC", m)); // a prefix, trimmed, as Hyprland does
+        assert!(!key_matches("desc:Acme Displays AD27", m));
+        assert!(!key_matches("desc:", m));
+        assert!(!key_matches("desc:HD60 X", m)); // the start of the description, not any part
+    }
+
+    #[test]
+    fn resolve_prefers_port_then_the_most_specific_device() {
+        let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let keys = k(&["desc:Elgato", "desc:Elgato Systems LLC HD60 X", "DP-4", "desc:Acme Displays AD27", "HDMI-A-9"]);
+        let r = resolve(&keys, &mons());
+        assert_eq!(r["HDMI-A-1"], "desc:Elgato Systems LLC HD60 X");
+        assert_eq!(r["DP-4"], "DP-4");
+        assert!(!r.contains_key("DP-5"));
+        assert_eq!(r.len(), 2); // HDMI-A-9 isn't connected
+    }
+
+    #[test]
+    fn device_keyed_capture_output_follows_the_device() {
+        // The Elgato moved from HDMI-A-2 to HDMI-A-1 (2026-12-07); keyed by
+        // device it's still a mirror and still shows what the panel chose.
+        let caps = HashMap::from([("HDMI-A-1".to_string(), ("desc:Elgato Systems LLC HD60 X".to_string(), json!({"source": "DP-4"})))]);
+        let saved = vec![("DP-4".to_string(), "mindhands".to_string()), ("HDMI-A-1".to_string(), "hands".to_string())];
+        let o = merge_overrides(HashMap::new(), &caps, saved.clone(), &HashMap::new());
+        assert_eq!(o["HDMI-A-1"], "mirror"); // a saved role can't take a capture output
+        assert_eq!(o["DP-4"], "mindhands");
+        let shows = HashMap::from([("desc:Elgato Systems LLC HD60 X".to_string(), "memory".to_string())]);
+        assert_eq!(merge_overrides(HashMap::new(), &caps, saved, &shows)["HDMI-A-1"], "memory");
+        // A choice saved by port before keys could be devices still counts.
+        let old = HashMap::from([("HDMI-A-1".to_string(), "memory".to_string())]);
+        assert_eq!(capture_show(&old, "desc:Elgato Systems LLC HD60 X", "HDMI-A-1"), "memory");
+        assert_eq!(capture_show(&HashMap::new(), "desc:Elgato Systems LLC HD60 X", "HDMI-A-1"), "mirror");
     }
 
     #[test]
