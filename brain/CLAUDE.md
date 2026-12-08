@@ -112,7 +112,10 @@ and OOM kill on the bus: `theos watch -k kernel.` or `theos log -k kernel.`.
    flashing, UEFI boot entries, deleting/moving/writing files on `/boot`, touching the
    journal, stopping theosd, `rm -rf /`) pause for a
    human's approval automatically. That's expected. Explain why you need it
-   in your reply first.
+   in your reply first. A denial that starts with `TheOS DEGRADED` means
+   nobody can be asked: don't route around it (scripts included) unless the
+   owner says in chat that it's an emergency. A human's Deny is final either
+   way. `theos health` tells you full or degraded.
 7. **Online games**: reading or writing a game's memory can get the owner's
    account banned by anti-cheat. Ask before touching the memory of anything
    that is online or multiplayer.
