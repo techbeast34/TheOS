@@ -92,6 +92,31 @@ pub fn to_event(p: &Value) -> Event {
     Event::new(kind).title(title).text(clip(&text, 4000)).data(data)
 }
 
+/// Why nobody can be asked to approve a guarded action, from theosd's `state` reply
+/// (or the error reaching it). None: a human can be asked (or we can't tell: an
+/// older theosd without `screens`, so ask as before).
+pub fn degraded(state: &anyhow::Result<Value>) -> Option<String> {
+    match state {
+        Err(e) => Some(format!("theosd unreachable ({e:#}).")),
+        Ok(s) if s["screens"].as_u64() == Some(0) =>
+            Some("no screen can show approval questions (no cockpit page or Desk Companion connected).".into()),
+        Ok(_) => None,
+    }
+}
+
+/// Poll theosd's state until a human can be asked, up to `tries` times `pause` apart.
+/// Covers the seconds after a theosd or cockpit restart, while pages reconnect (their
+/// backoff tops out at 5 s), so those don't read as "degraded". Returns the last reply.
+pub fn settle(mut poll: impl FnMut() -> anyhow::Result<Value>, tries: u32, pause: Duration) -> anyhow::Result<Value> {
+    let mut r = poll();
+    for _ in 1..tries {
+        if degraded(&r).is_none() { break; }
+        std::thread::sleep(pause);
+        r = poll();
+    }
+    r
+}
+
 fn decision(allow: bool, reason: &str) -> Value {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -142,6 +167,15 @@ pub fn run() -> Out {
         return Ok(Value::Null);
     }
     let Some(hit) = guard::check_tool(&tool, &input) else { return Ok(Value::Null) };
+
+    // Nobody to ask (theosd down, or no screen to show the question): say so at once
+    // instead of waiting out the ask, and create no question that could surface later.
+    let state = settle(|| Bus::connect().and_then(|mut b| b.call(&json!({"op": "state"}), Some(Duration::from_secs(2)))),
+                       13, Duration::from_millis(500));
+    if let Some(why) = degraded(&state) {
+        return Ok(decision(false, &format!(
+            "TheOS DEGRADED: {why} Guarded action ({}) needs a human's approval and nobody can be asked.", hit.rule)));
+    }
 
     let what = summarize(&tool, &input);
     let question = format!("Claude wants to run:\n\n{what}\n\nThis {}. Allow it?", hit.reason);
@@ -196,6 +230,31 @@ mod tests {
         let v = shrink(&json!({"a": "x".repeat(100), "b": [1, "y".repeat(100)]}), 10);
         assert_eq!(v["a"].as_str().unwrap().chars().count(), 10);
         assert_eq!(v["b"][0], 1);
+    }
+
+    #[test]
+    fn settle_waits_out_a_reconnect() {
+        let mut replies = vec![Ok(json!({"screens": 0})), Ok(json!({"screens": 0})), Ok(json!({"screens": 1}))].into_iter();
+        let r = settle(|| replies.next().unwrap(), 5, Duration::ZERO);
+        assert_eq!(degraded(&r), None); // a page came back: ask as usual
+
+        let mut n = 0;
+        let r = settle(|| { n += 1; Ok(json!({"screens": 0})) }, 4, Duration::ZERO);
+        assert_eq!(n, 4); // gave up after the tries
+        assert!(degraded(&r).is_some());
+
+        let mut n = 0;
+        let _ = settle(|| { n += 1; Ok(json!({"screens": 2})) }, 4, Duration::ZERO);
+        assert_eq!(n, 1); // healthy: one call, no waiting
+    }
+
+    #[test]
+    fn degraded_reasons() {
+        assert_eq!(degraded(&Ok(json!({"ok": true, "screens": 1}))), None);
+        assert_eq!(degraded(&Ok(json!({"ok": true}))), None); // older theosd: unknown, ask as today
+        assert_eq!(degraded(&Ok(json!({"ok": true, "screens": 0}))).unwrap(),
+            "no screen can show approval questions (no cockpit page or Desk Companion connected).");
+        assert!(degraded(&Err(anyhow::anyhow!("connection refused"))).unwrap().starts_with("theosd unreachable (connection refused)"));
     }
 
     #[test]

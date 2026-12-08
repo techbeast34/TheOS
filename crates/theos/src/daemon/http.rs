@@ -5,6 +5,7 @@
 //! could DNS-rebind its own name to 127.0.0.1 and, being "same-origin" with
 //! itself, read /api/state and /api/history (my whole activity log).
 
+use std::time::{Duration, Instant};
 use super::Hub;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -126,7 +127,23 @@ async fn ws(State(hub): State<Arc<Hub>>, axum::Extension(Gated(gated)): axum::Ex
     up.on_upgrade(move |sock| session(hub, sock, gated))
 }
 
+/// Liveness for cockpit sessions: a peer that vanished without closing (e.g. the
+/// Windows VM hard-stopped under Desk Companion) must stop counting as a screen
+/// long before TCP gives up (~15 min), or the guard would ask into the void.
+const PING_EVERY: Duration = Duration::from_secs(15);
+const SILENT_LIMIT: Duration = Duration::from_secs(45);
+const SEND_LIMIT: Duration = Duration::from_secs(10);
+
+/// Nothing at all (not even a pong) heard from the peer for longer than `SILENT_LIMIT`.
+fn peer_silent(last_heard: Instant, now: Instant) -> bool {
+    now.duration_since(last_heard) > SILENT_LIMIT
+}
+
 async fn session(hub: Arc<Hub>, mut sock: WebSocket, gated: bool) {
+    let _screen = super::ScreenGuard::new(hub.clone());
+    let mut last_heard = Instant::now();
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.tick().await; // the first tick is immediate
     let mut rx = hub.events.subscribe();
     let mut trx = hub.telemetry.subscribe();
     let hello = json!({
@@ -150,13 +167,21 @@ async fn session(hub: Arc<Hub>, mut sock: WebSocket, gated: bool) {
                 let t = trx.borrow_and_update().clone();
                 json!({"type": "telemetry", "data": *t})
             }
-            msg = sock.recv() => match msg {
-                Some(Ok(Message::Text(t))) => { handle_client(&hub, &t, gated); continue; }
-                Some(Ok(_)) => continue,
-                _ => return,
-            },
+            msg = sock.recv() => {
+                last_heard = Instant::now();
+                match msg {
+                    Some(Ok(Message::Text(t))) => { handle_client(&hub, &t, gated); continue; }
+                    Some(Ok(_)) => continue, // pongs (and anything else) just prove the peer is alive
+                    _ => return,
+                }
+            }
+            _ = ping.tick() => {
+                if peer_silent(last_heard, Instant::now()) { return; }
+                if !matches!(tokio::time::timeout(SEND_LIMIT, sock.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) { return; }
+                continue;
+            }
         };
-        if sock.send(Message::Text(out.to_string().into())).await.is_err() {
+        if !matches!(tokio::time::timeout(SEND_LIMIT, sock.send(Message::Text(out.to_string().into()))).await, Ok(Ok(()))) {
             return;
         }
     }
@@ -217,6 +242,14 @@ pub(super) fn handle_client(hub: &Hub, text: &str, gated: bool) {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn silent_peer_is_dropped_after_the_limit() {
+        let t0 = std::time::Instant::now();
+        assert!(!peer_silent(t0, t0 + SILENT_LIMIT - Duration::from_secs(1)));
+        assert!(peer_silent(t0, t0 + SILENT_LIMIT + Duration::from_secs(1)));
+        assert!(PING_EVERY * 2 < SILENT_LIMIT); // a live browser gets two pings to answer
+    }
 
     #[test]
     fn origin_check() {
