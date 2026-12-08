@@ -127,6 +127,7 @@ async fn ws(State(hub): State<Arc<Hub>>, axum::Extension(Gated(gated)): axum::Ex
 }
 
 async fn session(hub: Arc<Hub>, mut sock: WebSocket, gated: bool) {
+    let _screen = super::ScreenGuard::new(hub.clone());
     let mut rx = hub.events.subscribe();
     let mut trx = hub.telemetry.subscribe();
     let hello = json!({
