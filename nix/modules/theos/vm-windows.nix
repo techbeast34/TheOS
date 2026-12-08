@@ -141,8 +141,11 @@ let
   # real install on the NVMe. systemd sends SIGTERM only after TimeoutStopSec.
   stopScript = pkgs.writeText "theos-vm-stop.py" ''
     import json, os, socket, sys, time
-    pid = int(sys.argv[1]); sock_path = sys.argv[2]; wait = int(sys.argv[3])
     def log(m): print("theos-vm-stop:", m, flush=True)
+    # $MAINPID is empty when QEMU already exited (Windows shut itself down): nothing to stop.
+    if not sys.argv[1]:
+        log("QEMU already exited; nothing to stop"); sys.exit(0)
+    pid = int(sys.argv[1]); sock_path = sys.argv[2]; wait = int(sys.argv[3])
     def alive():
         try:
             os.kill(pid, 0); return True
@@ -485,7 +488,7 @@ in
               "${theos}/bin/theos vm bind"
             ];
             ExecStart = runner;
-            ExecStop = "${pkgs.python3}/bin/python3 ${stopScript} $MAINPID /run/theos/vm/qmp-stop.sock 280";
+            ExecStop = "${pkgs.python3}/bin/python3 ${stopScript} \"\${MAINPID}\" /run/theos/vm/qmp-stop.sock 280";
             ExecStopPost = "${theos}/bin/theos vm unbind";
             RuntimeDirectory = "theos/vm";
             RuntimeDirectoryPreserve = "no";
