@@ -104,6 +104,19 @@ pub fn degraded(state: &anyhow::Result<Value>) -> Option<String> {
     }
 }
 
+/// Poll theosd's state until a human can be asked, up to `tries` times `pause` apart.
+/// Covers the seconds after a theosd or cockpit restart, while pages reconnect (their
+/// backoff tops out at 5 s), so those don't read as "degraded". Returns the last reply.
+pub fn settle(mut poll: impl FnMut() -> anyhow::Result<Value>, tries: u32, pause: Duration) -> anyhow::Result<Value> {
+    let mut r = poll();
+    for _ in 1..tries {
+        if degraded(&r).is_none() { break; }
+        std::thread::sleep(pause);
+        r = poll();
+    }
+    r
+}
+
 fn decision(allow: bool, reason: &str) -> Value {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -157,7 +170,8 @@ pub fn run() -> Out {
 
     // Nobody to ask (theosd down, or no screen to show the question): say so at once
     // instead of waiting out the ask, and create no question that could surface later.
-    let state = Bus::connect().and_then(|mut b| b.call(&json!({"op": "state"}), Some(Duration::from_secs(2))));
+    let state = settle(|| Bus::connect().and_then(|mut b| b.call(&json!({"op": "state"}), Some(Duration::from_secs(2)))),
+                       13, Duration::from_millis(500));
     if let Some(why) = degraded(&state) {
         return Ok(decision(false, &format!(
             "TheOS DEGRADED: {why} Guarded action ({}) needs a human's approval and nobody can be asked.", hit.rule)));
@@ -216,6 +230,22 @@ mod tests {
         let v = shrink(&json!({"a": "x".repeat(100), "b": [1, "y".repeat(100)]}), 10);
         assert_eq!(v["a"].as_str().unwrap().chars().count(), 10);
         assert_eq!(v["b"][0], 1);
+    }
+
+    #[test]
+    fn settle_waits_out_a_reconnect() {
+        let mut replies = vec![Ok(json!({"screens": 0})), Ok(json!({"screens": 0})), Ok(json!({"screens": 1}))].into_iter();
+        let r = settle(|| replies.next().unwrap(), 5, Duration::ZERO);
+        assert_eq!(degraded(&r), None); // a page came back: ask as usual
+
+        let mut n = 0;
+        let r = settle(|| { n += 1; Ok(json!({"screens": 0})) }, 4, Duration::ZERO);
+        assert_eq!(n, 4); // gave up after the tries
+        assert!(degraded(&r).is_some());
+
+        let mut n = 0;
+        let _ = settle(|| { n += 1; Ok(json!({"screens": 2})) }, 4, Duration::ZERO);
+        assert_eq!(n, 1); // healthy: one call, no waiting
     }
 
     #[test]
