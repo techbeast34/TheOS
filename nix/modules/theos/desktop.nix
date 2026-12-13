@@ -140,7 +140,10 @@ in
       xdg-utils
       openrgb   # night mode: keyboard RGB off
       gh usbutils  # Claude's own tools; system-wide so GC can't pull them mid-task
+      nautilus cifs-utils  # file manager for the humans (owner, 2026-12-13: SMB shares); mount.cifs as a fallback
     ];
+    # Network shares in the file manager (smb://, sftp://) and removable media.
+    services.gvfs.enable = true;
     # OpenRGB's udev rules: lets the seat user (Claude) drive RGB devices without root.
     services.udev.packages = [ pkgs.openrgb ];
     # Without this, NixOS's own default (services.gnome.at-spi2-core.nix)
