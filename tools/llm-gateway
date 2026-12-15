@@ -9,7 +9,7 @@
 
 Backends come from $LLM_GATEWAY_BACKENDS (JSON), for example
   {"gpu": {"base": "http://127.0.0.1:11434/v1", "models": ["qwen3:8b"]},
-   "pi":  {"base": "http://192.168.50.66:8080/v1", "models": ["rkllm"]}}
+   "pi":  {"base": "http://192.168.1.50:8080/v1", "models": ["rkllm"]}}
 Listens on $LLM_GATEWAY_LISTEN (default 127.0.0.1:8088). No authentication:
 expose it only to a trusted network (the NixOS module does that with the firewall).
 Python standard library only. Responses, including streamed ones, are passed
