@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""llm-gateway: one OpenAI-style endpoint in front of several local model servers.
+
+  GET  /                      a small chat page (pick a model, chat, streamed)
+  GET  /v1/models             every model of every backend
+  POST /v1/chat/completions   routed to the backend that serves body["model"]
+                              (a backend's name, e.g. "pi" or "gpu", also works)
+  GET  /health                which backends answer
+
+Backends come from $LLM_GATEWAY_BACKENDS (JSON), for example
+  {"gpu": {"base": "http://127.0.0.1:11434/v1", "models": ["qwen3:8b"]},
+   "pi":  {"base": "http://192.168.50.66:8080/v1", "models": ["rkllm"]}}
+Listens on $LLM_GATEWAY_LISTEN (default 127.0.0.1:8088). No authentication:
+expose it only to a trusted network (the NixOS module does that with the firewall).
+Python standard library only. Responses, including streamed ones, are passed
+through unchanged; one request per backend at a time, since small boards
+(the Pi's NPU server) handle one at a time anyway.
+"""
+import http.client, http.server, json, os, socketserver, sys, threading, urllib.parse
+
+BACKENDS = json.loads(os.environ.get("LLM_GATEWAY_BACKENDS") or "{}")
+HOST, _, PORT = (os.environ.get("LLM_GATEWAY_LISTEN") or "127.0.0.1:8088").rpartition(":")
+LOCKS = {name: threading.Lock() for name in BACKENDS}
+TIMEOUT = float(os.environ.get("LLM_GATEWAY_TIMEOUT", 600))
+
+
+def pick(model):
+    for name, b in BACKENDS.items():
+        if model == name or model in b.get("models", []):
+            return name, b
+    return None, None
+
+
+def connect(base, timeout):
+    u = urllib.parse.urlsplit(base)
+    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    return cls(u.hostname, u.port, timeout=timeout), u.path.rstrip("/")
+
+
+def alive(base):
+    try:
+        c, path = connect(base, 3); c.request("GET", path + "/models"); ok = c.getresponse().status == 200; c.close(); return ok
+    except OSError:
+        return False
+
+
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local models</title><style>
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#1d1d1f;--mut:#6e6e73;--line:#d2d2d7;--me:#e8eefc;--acc:#2f5fd0}
+@media(prefers-color-scheme:dark){:root{--bg:#151517;--fg:#ececf0;--mut:#9a9aa2;--line:#333338;--me:#1f2a44;--acc:#7da2ff}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:100vh}
+header{display:flex;gap:.75rem;align-items:center;padding:.6rem 1rem;border-bottom:1px solid var(--line)}
+header h1{font-size:1rem;margin:0;font-weight:600}header select,header button{font:inherit;padding:.3rem .5rem;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit}
+#st{color:var(--mut);font-size:.85rem;margin-left:auto}
+main{flex:1;overflow:auto;padding:1rem;max-width:52rem;width:100%;margin:0 auto}
+.m{white-space:pre-wrap;padding:.6rem .8rem;border-radius:8px;margin:.5rem 0}.u{background:var(--me)}.a{border:1px solid var(--line)}
+.meta{color:var(--mut);font-size:.8rem}
+form{display:flex;gap:.5rem;padding:.75rem 1rem;border-top:1px solid var(--line);max-width:52rem;width:100%;margin:0 auto}
+textarea{flex:1;font:inherit;padding:.5rem;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;resize:vertical;min-height:2.6rem}
+form button{font:inherit;padding:0 1rem;border:0;border-radius:8px;background:var(--acc);color:#fff}
+</style></head><body>
+<header><h1>Local models</h1><select id="model"></select><button id="clear" type="button">New chat</button><span id="st"></span></header>
+<main id="log"></main>
+<form id="f"><textarea id="q" placeholder="Message (Enter sends, Shift+Enter for a new line)"></textarea><button>Send</button></form>
+<script>
+const $=s=>document.querySelector(s);let hist=[];
+fetch('health').then(r=>r.json()).then(h=>{for(const [b,v] of Object.entries(h))for(const m of v.models){const o=document.createElement('option');o.value=m;o.textContent=`${m} (${b}${v.up?'':', down'})`;o.disabled=!v.up;$('#model').append(o)}});
+function add(cls,text){const d=document.createElement('div');d.className='m '+cls;d.textContent=text;$('#log').append(d);d.scrollIntoView();return d}
+$('#clear').onclick=()=>{hist=[];$('#log').textContent=''};
+$('#q').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#f').requestSubmit()}};
+$('#f').onsubmit=async e=>{e.preventDefault();const q=$('#q').value.trim();if(!q)return;$('#q').value='';
+ hist.push({role:'user',content:q});add('u',q);const out=add('a','…'),t0=performance.now();let text='',n=0,r_n=0;$('#st').textContent='thinking…';
+ try{const r=await fetch('v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:$('#model').value,messages:hist,stream:true})});
+  if(!r.ok)throw new Error(r.status+' '+await r.text());
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
+  for(;;){const {value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;
+   while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line.startsWith('data:'))continue;const d=line.slice(5).trim();if(d==='[DONE]')continue;
+    try{const j=JSON.parse(d),c=j.choices&&j.choices[0];const piece=c&&((c.delta&&c.delta.content)||(c.message&&c.message.content))||'';if(c&&c.delta&&c.delta.reasoning&&!text){r_n++;out.textContent=`(thinking… ${r_n} tokens)`}if(piece){text+=piece;n++;out.textContent=text}}catch(_){}}}
+  if(!text&&buf.trim()){try{const j=JSON.parse(buf);text=j.choices[0].message.content;out.textContent=text}catch(_){}}
+  hist.push({role:'assistant',content:text});const s=(performance.now()-t0)/1000;$('#st').textContent=`${s.toFixed(1)} s`+(n>1?`, ~${(n/s).toFixed(1)} tokens/s`:'');
+ }catch(err){out.textContent='Error: '+err.message;$('#st').textContent='';hist.pop()}};
+</script></body></html>"""
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *a):
+        sys.stderr.write("%s %s\n" % (self.client_address[0], fmt % a))
+
+    def send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+
+    def do_GET(self):
+        p = self.path.split("?")[0]
+        if p in ("/", "/index.html"): return self.send(200, PAGE, "text/html; charset=utf-8")
+        if p == "/v1/models":
+            return self.send(200, {"object": "list", "data": [{"id": m, "object": "model", "owned_by": n} for n, b in BACKENDS.items() for m in b.get("models", [])]})
+        if p == "/health":
+            return self.send(200, {n: {"up": alive(b["base"]), "models": b.get("models", [])} for n, b in BACKENDS.items()})
+        self.send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/v1/chat/completions": return self.send(404, {"error": "not found"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except ValueError:
+            return self.send(400, {"error": "body is not JSON"})
+        name, b = pick(body.get("model", ""))
+        if not b: return self.send(400, {"error": f"unknown model {body.get('model')!r}; known: " + ", ".join(m for x in BACKENDS.values() for m in x.get("models", []))})
+        if body.get("model") == name and b.get("models"): body["model"] = b["models"][0]
+        with LOCKS[name]:
+            try:
+                c, path = connect(b["base"], TIMEOUT)
+                c.request("POST", path + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+                r = c.getresponse()
+            except OSError as e:
+                return self.send(502, {"error": f"backend {name} unreachable: {e}"})
+            self.send_response(r.status)
+            self.send_header("Content-Type", r.getheader("Content-Type", "application/json")); self.send_header("Transfer-Encoding", "chunked"); self.send_header("X-Backend", name); self.end_headers()
+            try:
+                while True:
+                    chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
+                    if not chunk: break
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk)); self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                c.close()
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+if __name__ == "__main__":
+    if not BACKENDS: sys.exit("LLM_GATEWAY_BACKENDS is empty")
+    print(f"llm-gateway on {HOST}:{PORT}: " + ", ".join(f"{n} -> {b['base']}" for n, b in BACKENDS.items()), flush=True)
+    Server((HOST, int(PORT)), H).serve_forever()
