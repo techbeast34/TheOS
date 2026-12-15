@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -50,8 +50,28 @@ pub struct Hub {
     pub eyes: Mutex<Option<Arc<bridge::EyesLink>>>,
     /// When a human marked themselves present (unix ms; 0 = not marked). See `presence`.
     pub present_since_ms: AtomicU64,
+    /// Live cockpit sessions (every cockpit page and Desk Companion): screens that can
+    /// show an approval question. The guard reads it from `state()`. See `ScreenGuard`.
+    pub screens: AtomicUsize,
     journal: Mutex<Journal>,
     transcripts: Mutex<HashSet<PathBuf>>,
+}
+
+/// Counts one screen while it lives: created when a cockpit session starts, dropped
+/// on every way it ends (including errors), so `Hub.screens` can't drift.
+pub struct ScreenGuard(Arc<Hub>);
+
+impl ScreenGuard {
+    pub fn new(hub: Arc<Hub>) -> ScreenGuard {
+        hub.screens.fetch_add(1, Ordering::Relaxed);
+        ScreenGuard(hub)
+    }
+}
+
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        self.0.screens.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Hub {
@@ -72,6 +92,7 @@ impl Hub {
             pause_backend: Mutex::new(None),
             eyes: Mutex::new(None),
             present_since_ms: AtomicU64::new(0),
+            screens: AtomicUsize::new(0),
             journal: Mutex::new(Journal::new(journal_dir)),
             transcripts: Mutex::new(HashSet::new()),
         })
@@ -149,6 +170,7 @@ impl Hub {
             "paused": self.paused.load(Ordering::Relaxed),
             "presence": self.presence(),
             "asks": self.open_asks(),
+            "screens": self.screens.load(Ordering::Relaxed),
             "telemetry": *self.telemetry.borrow().clone(),
         })
     }
@@ -288,6 +310,20 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screens_count_live_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        let hub = Hub::new(d.path().into());
+        assert_eq!(hub.state()["screens"], 0);
+        let a = ScreenGuard::new(hub.clone());
+        let b = ScreenGuard::new(hub.clone());
+        assert_eq!(hub.state()["screens"], 2);
+        drop(a);
+        assert_eq!(hub.state()["screens"], 1);
+        drop(b);
+        assert_eq!(hub.state()["screens"], 0);
+    }
 
     #[tokio::test]
     async fn emit_journal_history() {

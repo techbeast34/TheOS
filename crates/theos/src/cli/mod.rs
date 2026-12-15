@@ -200,6 +200,8 @@ pub enum Cmd {
     },
     /// Check every TheOS component.
     Doctor,
+    /// Full or degraded: can a human see and stop Claude right now? Exit 1 when degraded.
+    Health,
     /// Check that every boot entry's kernel and initrd are on the EFI partition.
     BootCheck {
         #[arg(long, default_value = "/boot")]
@@ -277,6 +279,13 @@ pub fn main() {
             }
         }
         Cmd::Doctor => system::doctor(),
+        Cmd::Health => match system::health() {
+            Ok(v) if v["state"] != "full" => {
+                print(&v, pretty);
+                std::process::exit(1);
+            }
+            r => r,
+        },
         Cmd::BootCheck { esp } => crate::bootfiles::check_privileged(&esp),
         Cmd::Desktop { cmd } => health::run(cmd),
         Cmd::Statusline => limits::statusline(),

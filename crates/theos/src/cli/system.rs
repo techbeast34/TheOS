@@ -140,6 +140,34 @@ fn nvidia_card_present() -> bool {
 }
 
 pub fn doctor() -> Out {
+    let checks = checks();
+    let ok = checks.iter().all(|c| c["ok"] == true);
+    Ok(json!({"ok": ok, "checks": checks}))
+}
+
+/// The checks that decide whether a human can see and stop Claude right now.
+const HEALTH_CHECKS: [&str; 3] = ["theosd", "journal-append-only", "pause-covers-claude"];
+
+/// Full or degraded, from doctor's checks and theosd's count of connected screens
+/// (None when theosd couldn't be asked: then screens count as missing too).
+pub fn verdict(checks: &[Value], screens: Option<u64>) -> Value {
+    let mut missing: Vec<&str> = HEALTH_CHECKS.iter().copied()
+        .filter(|n| checks.iter().any(|c| c["check"] == *n && c["ok"] != true))
+        .collect();
+    if !screens.is_some_and(|n| n > 0) {
+        missing.push("screens");
+    }
+    json!({"state": if missing.is_empty() { "full" } else { "degraded" }, "missing": missing, "screens": screens})
+}
+
+/// `theos health`: can a human see and stop Claude right now?
+pub fn health() -> Out {
+    let screens = Bus::connect().and_then(|mut b| b.call(&json!({"op": "state"}), Some(Duration::from_secs(2))))
+        .ok().and_then(|s| s["screens"].as_u64());
+    Ok(verdict(&checks(), screens))
+}
+
+fn checks() -> Vec<Value> {
     let mut checks = vec![];
     let mut check = |name: &str, ok: bool, detail: String| checks.push(json!({"check": name, "ok": ok, "detail": detail}));
 
@@ -200,8 +228,7 @@ pub fn doctor() -> Out {
         Ok(v) => check("boot-files", v["ok"] == true, crate::bootfiles::summary(&v)),
         Err(e) => check("boot-files", false, format!("{e:#}")),
     }
-    let ok = checks.iter().all(|c| c["ok"] == true);
-    Ok(json!({"ok": ok, "checks": checks}))
+    checks
 }
 
 /// The owner's rule: always keep the newest 5 system generations to roll
@@ -228,6 +255,18 @@ pub fn rollback_targets(profile: &std::path::Path) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_verdict() {
+        let ok = |n: &str| json!({"check": n, "ok": true, "detail": ""});
+        let bad = |n: &str| json!({"check": n, "ok": false, "detail": "x"});
+        let all = vec![ok("theosd"), ok("journal-append-only"), ok("pause-covers-claude"), bad("zenity")];
+        assert_eq!(verdict(&all, Some(2))["state"], "full"); // unrelated failures don't count
+        assert_eq!(verdict(&all, Some(0))["missing"], json!(["screens"]));
+        let v = verdict(&[bad("theosd"), ok("journal-append-only"), ok("pause-covers-claude")], None);
+        assert_eq!(v["state"], "degraded");
+        assert_eq!(v["missing"], json!(["theosd", "screens"])); // no state => screens unknown => missing
+    }
 
     #[test]
     fn rollback_targets_rule() {
