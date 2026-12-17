@@ -156,7 +156,8 @@ in
       cfg.package
       bpftrace
       git jq ripgrep fd tree file unzip zip curl wget
-      htop btop lsof strace gdb
+      htop lsof strace gdb
+      (btop.override { cudaSupport = true; })   # sees the NVIDIA card (NVML via the driver runpath); without it btop shows only the iGPU
       pciutils usbutils lm_sensors dmidecode smartmontools nvme-cli
       python3
     ];
