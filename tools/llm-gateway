@@ -6,6 +6,8 @@
   POST /v1/chat/completions   routed to the backend that serves body["model"]
                               (a backend's name, e.g. "pi" or "gpu", also works)
   GET  /health                which backends answer
+  POST /v1/memory/clear       debug: ask body["model"]'s server to forget what it has stored
+                              (Engram servers archive their memories; others answer 404)
 
 Backends come from $LLM_GATEWAY_BACKENDS (JSON), for example
   {"gpu": {"base": "http://127.0.0.1:11434/v1", "models": ["qwen3:8b"]},
@@ -59,7 +61,7 @@ form{display:flex;gap:.5rem;padding:.75rem 1rem;border-top:1px solid var(--line)
 textarea{flex:1;font:inherit;padding:.5rem;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;resize:vertical;min-height:2.6rem}
 form button{font:inherit;padding:0 1rem;border:0;border-radius:8px;background:var(--acc);color:#fff}
 </style></head><body>
-<header><h1>Local models</h1><select id="model"></select><button id="clear" type="button">New chat</button><span id="st"></span></header>
+<header><h1>Local models</h1><select id="model"></select><button id="clear" type="button">New chat</button><button id="wipe" type="button" title="Debug: make the selected model forget everything it has stored">Clear memories</button><span id="st"></span></header>
 <main id="log"></main>
 <form id="f" autocomplete="off"><textarea id="q" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" placeholder="Message (Enter sends, Shift+Enter for a new line)"></textarea><button>Send</button></form>
 <script>
@@ -67,6 +69,10 @@ const $=s=>document.querySelector(s);let hist=[];
 fetch('health').then(r=>r.json()).then(h=>{for(const [b,v] of Object.entries(h))for(const m of v.models){const o=document.createElement('option');o.value=m;o.textContent=`${m} (${b}${v.up?'':', down'})`;o.disabled=!v.up;$('#model').append(o)}});
 function add(cls,text){const d=document.createElement('div');d.className='m '+cls;d.textContent=text;$('#log').append(d);d.scrollIntoView();return d}
 $('#clear').onclick=()=>{hist=[];$('#log').textContent=''};
+$('#wipe').onclick=async()=>{const m=$('#model').value;if(!m||!confirm(`Debug: clear everything ${m} remembers and start a new chat?\n(Engram moves its memories to an archive folder on its server.)`))return;
+ $('#st').textContent='clearing memories…';try{const r=await fetch('v1/memory/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})});
+  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);hist=[];$('#log').textContent='';$('#st').textContent=`${m}: cleared ${j.entities} people, ${j.claims} memories`}
+ catch(err){$('#st').textContent='Clear failed: '+err.message}};
 $('#q').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#f').requestSubmit()}};
 $('#f').onsubmit=async e=>{e.preventDefault();const q=$('#q').value.trim();if(!q)return;$('#q').value='';
  hist.push({role:'user',content:q});add('u',q);const out=add('a','…'),t0=performance.now();let text='',n=0,r_n=0;$('#st').textContent='thinking…';
@@ -101,14 +107,28 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, {n: {"up": alive(b["base"]), "models": b.get("models", [])} for n, b in BACKENDS.items()})
         self.send(404, {"error": "not found"})
 
+    def clear_memory(self, name, b, model):
+        """debug (chat page button): forward to the backend's POST <base>/memory/clear; a backend without one keeps no memory we can clear"""
+        with LOCKS[name]:
+            try:
+                c, path = connect(b["base"], 60)
+                c.request("POST", path + "/memory/clear", json.dumps({"model": model}).encode(), {"Content-Type": "application/json"})
+                r = c.getresponse(); data = r.read(); c.close()
+            except OSError as e:
+                return self.send(502, {"error": f"backend {name} unreachable: {e}"})
+        if r.status == 404: return self.send(404, {"error": f"{model} keeps no memory this page can clear"})
+        self.send(r.status, data, r.getheader("Content-Type", "application/json"))
+
     def do_POST(self):
-        if self.path.split("?")[0] != "/v1/chat/completions": return self.send(404, {"error": "not found"})
+        route = self.path.split("?")[0]
+        if route not in ("/v1/chat/completions", "/v1/memory/clear"): return self.send(404, {"error": "not found"})
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except ValueError:
             return self.send(400, {"error": "body is not JSON"})
         name, b = pick(body.get("model", ""))
         if not b: return self.send(400, {"error": f"unknown model {body.get('model')!r}; known: " + ", ".join(m for x in BACKENDS.values() for m in x.get("models", []))})
+        if route == "/v1/memory/clear": return self.clear_memory(name, b, body.get("model"))
         if body.get("model") == name and b.get("models"): body["model"] = b["models"][0]
         with LOCKS[name]:
             try:
