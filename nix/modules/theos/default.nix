@@ -6,7 +6,7 @@ let
   cfg = config.theos;
 in
 {
-  imports = [ ./brain.nix ./desktop.nix ./safety.nix ./hardening.nix ./secureboot.nix ./vm-windows.nix ./local.nix ];
+  imports = [ ./brain.nix ./desktop.nix ./safety.nix ./hardening.nix ./secureboot.nix ./vm-windows.nix ./local.nix ./llm-gateway.nix ];
 
   options.theos = {
     enable = lib.mkEnableOption "TheOS" // { default = true; };
