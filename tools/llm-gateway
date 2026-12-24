@@ -61,7 +61,7 @@ form button{font:inherit;padding:0 1rem;border:0;border-radius:8px;background:va
 </style></head><body>
 <header><h1>Local models</h1><select id="model"></select><button id="clear" type="button">New chat</button><span id="st"></span></header>
 <main id="log"></main>
-<form id="f"><textarea id="q" placeholder="Message (Enter sends, Shift+Enter for a new line)"></textarea><button>Send</button></form>
+<form id="f" autocomplete="off"><textarea id="q" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" placeholder="Message (Enter sends, Shift+Enter for a new line)"></textarea><button>Send</button></form>
 <script>
 const $=s=>document.querySelector(s);let hist=[];
 fetch('health').then(r=>r.json()).then(h=>{for(const [b,v] of Object.entries(h))for(const m of v.models){const o=document.createElement('option');o.value=m;o.textContent=`${m} (${b}${v.up?'':', down'})`;o.disabled=!v.up;$('#model').append(o)}});
