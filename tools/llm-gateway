@@ -8,6 +8,9 @@
   GET  /health                which backends answer
   POST /v1/memory/clear       debug: ask body["model"]'s server to forget what it has stored
                               (Engram servers archive their memories; others answer 404)
+  POST /v1/feedback           how one reply behaved, by behaviour rather than thumbs up/down:
+                              {model, turn, labels, correction?} -> body["model"]'s server
+                              (Engram servers keep it as training data; others answer 404)
 
 Backends come from $LLM_GATEWAY_BACKENDS (JSON), for example
   {"gpu": {"base": "http://127.0.0.1:11434/v1", "models": ["qwen3:8b"]},
@@ -57,6 +60,11 @@ header h1{font-size:1rem;margin:0;font-weight:600}header select,header button{fo
 main{flex:1;overflow:auto;padding:1rem;max-width:52rem;width:100%;margin:0 auto}
 .m{white-space:pre-wrap;padding:.6rem .8rem;border-radius:8px;margin:.5rem 0}.u{background:var(--me)}.a{border:1px solid var(--line)}
 .meta{color:var(--mut);font-size:.8rem}
+.fb{display:flex;flex-wrap:wrap;gap:.3rem;align-items:center;margin:-.2rem 0 .7rem;font-size:.8rem}
+.fb button{font:inherit;padding:.1rem .5rem;border:1px solid var(--line);border-radius:999px;background:transparent;color:var(--mut);cursor:pointer}
+.fb button.on{background:var(--acc);border-color:var(--acc);color:#fff}.fb button.send{color:var(--fg)}.fb button:disabled{opacity:.4;cursor:default}
+.fb .sep{width:1px;height:1rem;background:var(--line);margin:0 .15rem}.fb .fbs{color:var(--mut)}
+.fb textarea{flex:1 1 100%;min-height:2.2rem;font-size:.85rem}
 form{display:flex;gap:.5rem;padding:.75rem 1rem;border-top:1px solid var(--line);max-width:52rem;width:100%;margin:0 auto}
 textarea{flex:1;font:inherit;padding:.5rem;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;resize:vertical;min-height:2.6rem}
 form button{font:inherit;padding:0 1rem;border:0;border-radius:8px;background:var(--acc);color:#fff}
@@ -74,16 +82,31 @@ $('#wipe').onclick=async()=>{const m=$('#model').value;if(!m||!confirm(`Debug: c
   const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);hist=[];$('#log').textContent='';$('#st').textContent=`${m}: cleared ${j.entities} people, ${j.claims} memories`}
  catch(err){$('#st').textContent='Clear failed: '+err.message}};
 $('#q').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#f').requestSubmit()}};
-$('#f').onsubmit=async e=>{e.preventDefault();const q=$('#q').value.trim();if(!q)return;$('#q').value='';
+// Feedback by behaviour (not thumbs): one main verdict at most, plus the two smaller faults; the server turns them into a training reward.
+const MAIN=[['correct','✓ Correct','Right answer, good tone and grammar (+1)'],['asked','? Asked properly','Asked about something it had no way to know (0)'],
+ ['idk','… Didn’t know','Said it didn’t know, or asked about something I had already told it (−0.5)'],['wrong','✗ Wrong','Wrong answer (−1)']];
+const MODS=[['misspelling','Aa Misspelling','Misspelled a name or word (−0.2)'],['missed_save','+ Missed a fact','I told it a fact and it didn’t save it (−0.5)']];
+function fbar(el,model,turn){const b=document.createElement('div');b.className='fb';const sel=new Set();
+ const btn=(t,tip)=>{const x=document.createElement('button');x.type='button';x.textContent=t;x.title=tip;b.append(x);return x};
+ const pick=([l,t,tip],main)=>{const x=btn(t,tip);x.dataset.l=l;x.onclick=()=>{const on=sel.has(l);if(main)for(const [m] of MAIN)sel.delete(m);on?sel.delete(l):sel.add(l);paint()}};
+ MAIN.forEach(x=>pick(x,true));const sep=document.createElement('span');sep.className='sep';b.append(sep);MODS.forEach(x=>pick(x,false));
+ const fix=btn('✎ Better reply','Type the reply it should have given (optional)'),send=btn('Save','Save this feedback');send.className='send';
+ const st=document.createElement('span');st.className='fbs';b.append(st);const ta=document.createElement('textarea');ta.placeholder='The reply it should have given (optional)';ta.hidden=true;b.append(ta);
+ fix.onclick=()=>{ta.hidden=!ta.hidden;if(!ta.hidden)ta.focus()};
+ function paint(){for(const x of b.querySelectorAll('button[data-l]'))x.classList.toggle('on',sel.has(x.dataset.l));send.disabled=!sel.size;st.textContent=''}
+ send.onclick=async()=>{st.textContent='saving…';try{const r=await fetch('v1/feedback',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,turn,labels:[...sel],correction:ta.value.trim()})});
+  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);st.textContent=`saved (reward ${j.reward>0?'+':''}${j.reward})`}catch(err){st.textContent='not saved: '+err.message}};
+ paint();el.after(b)}
+$('#f').onsubmit=async e=>{e.preventDefault();const q=$('#q').value.trim();if(!q)return;$('#q').value='';const model=$('#model').value;let meta=null;
  hist.push({role:'user',content:q});add('u',q);const out=add('a','…'),t0=performance.now();let text='',n=0,r_n=0;$('#st').textContent='thinking…';
- try{const r=await fetch('v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:$('#model').value,messages:hist,stream:true})});
+ try{const r=await fetch('v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model,messages:hist,stream:true})});
   if(!r.ok)throw new Error(r.status+' '+await r.text());
   const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
   for(;;){const {value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;
    while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line.startsWith('data:'))continue;const d=line.slice(5).trim();if(d==='[DONE]')continue;
-    try{const j=JSON.parse(d),c=j.choices&&j.choices[0];const piece=c&&((c.delta&&c.delta.content)||(c.message&&c.message.content))||'';if(c&&c.delta&&c.delta.reasoning&&!text){r_n++;out.textContent=`(thinking… ${r_n} tokens)`}if(piece){text+=piece;n++;out.textContent=text}}catch(_){}}}
-  if(!text&&buf.trim()){try{const j=JSON.parse(buf);text=j.choices[0].message.content;out.textContent=text}catch(_){}}
-  hist.push({role:'assistant',content:text});const s=(performance.now()-t0)/1000;$('#st').textContent=`${s.toFixed(1)} s`+(n>1?`, ~${(n/s).toFixed(1)} tokens/s`:'');
+    try{const j=JSON.parse(d),c=j.choices&&j.choices[0];if(j.engram)meta=j.engram;const piece=c&&((c.delta&&c.delta.content)||(c.message&&c.message.content))||'';if(c&&c.delta&&c.delta.reasoning&&!text){r_n++;out.textContent=`(thinking… ${r_n} tokens)`}if(piece){text+=piece;n++;out.textContent=text}}catch(_){}}}
+  if(!text&&buf.trim()){try{const j=JSON.parse(buf);text=j.choices[0].message.content;out.textContent=text;if(j.engram)meta=j.engram}catch(_){}}
+  hist.push({role:'assistant',content:text});if(meta&&meta.turn)fbar(out,model,meta.turn);const s=(performance.now()-t0)/1000;$('#st').textContent=`${s.toFixed(1)} s`+(n>1?`, ~${(n/s).toFixed(1)} tokens/s`:'');
  }catch(err){out.textContent='Error: '+err.message;$('#st').textContent='';hist.pop()}};
 </script></body></html>"""
 
@@ -107,28 +130,33 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, {n: {"up": alive(b["base"]), "models": b.get("models", [])} for n, b in BACKENDS.items()})
         self.send(404, {"error": "not found"})
 
-    def clear_memory(self, name, b, model):
-        """debug (chat page button): forward to the backend's POST <base>/memory/clear; a backend without one keeps no memory we can clear"""
+    def forward(self, name, b, sub, body, missing):
+        """POST body to the backend's <base><sub> and pass its answer back; a backend without that route answers 404 -> `missing`"""
         with LOCKS[name]:
             try:
                 c, path = connect(b["base"], 60)
-                c.request("POST", path + "/memory/clear", json.dumps({"model": model}).encode(), {"Content-Type": "application/json"})
+                c.request("POST", path + sub, json.dumps(body).encode(), {"Content-Type": "application/json"})
                 r = c.getresponse(); data = r.read(); c.close()
             except OSError as e:
                 return self.send(502, {"error": f"backend {name} unreachable: {e}"})
-        if r.status == 404: return self.send(404, {"error": f"{model} keeps no memory this page can clear"})
+        if r.status == 404:                                     # the backend has no such route (not, e.g., "no turn <id>" from an Engram server)
+            try: err = json.loads(data).get("error", "")
+            except (ValueError, AttributeError): err = ""
+            if err in ("", "not found"): return self.send(404, {"error": missing})
         self.send(r.status, data, r.getheader("Content-Type", "application/json"))
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/v1/chat/completions", "/v1/memory/clear"): return self.send(404, {"error": "not found"})
+        if route not in ("/v1/chat/completions", "/v1/memory/clear", "/v1/feedback"): return self.send(404, {"error": "not found"})
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except ValueError:
             return self.send(400, {"error": "body is not JSON"})
         name, b = pick(body.get("model", ""))
         if not b: return self.send(400, {"error": f"unknown model {body.get('model')!r}; known: " + ", ".join(m for x in BACKENDS.values() for m in x.get("models", []))})
-        if route == "/v1/memory/clear": return self.clear_memory(name, b, body.get("model"))
+        model = body.get("model")
+        if route == "/v1/memory/clear": return self.forward(name, b, "/memory/clear", {"model": model}, f"{model} keeps no memory this page can clear")
+        if route == "/v1/feedback": return self.forward(name, b, "/feedback", body, f"{model} takes no feedback")
         if body.get("model") == name and b.get("models"): body["model"] = b["models"][0]
         with LOCKS[name]:
             try:
