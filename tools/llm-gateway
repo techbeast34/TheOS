@@ -85,7 +85,8 @@ $('#q').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#f'
 // Feedback by behaviour (not thumbs): one main verdict at most, plus the two smaller faults; the server turns them into a training reward.
 const MAIN=[['correct','✓ Correct','Right answer, good tone and grammar (+1)'],['asked','? Asked properly','Asked about something it had no way to know (0)'],
  ['idk','… Didn’t know','Said it didn’t know, or asked about something I had already told it (−0.5)'],['wrong','✗ Wrong','Wrong answer (−1)']];
-const MODS=[['misspelling','Aa Misspelling','Misspelled a name or word (−0.2)'],['missed_save','+ Missed a fact','I told it a fact and it didn’t save it (−0.5)']];
+const MODS=[['incomplete','◐ Incomplete','Right as far as it went, but it left part of the answer out (−0.5)'],['misspelling','Aa Misspelling','Misspelled a name or word (−0.2)'],
+ ['missed_save','+ Didn’t save a fact','I told it a fact and it didn’t save it (−0.5)']];
 function fbar(el,model,turn){const b=document.createElement('div');b.className='fb';const sel=new Set();
  const btn=(t,tip)=>{const x=document.createElement('button');x.type='button';x.textContent=t;x.title=tip;b.append(x);return x};
  const pick=([l,t,tip],main)=>{const x=btn(t,tip);x.dataset.l=l;x.onclick=()=>{const on=sel.has(l);if(main)for(const [m] of MAIN)sel.delete(m);on?sel.delete(l):sel.add(l);paint()}};
